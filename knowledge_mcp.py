@@ -88,7 +88,6 @@ def confirm_mode(environ: Any = None) -> ConfirmMode:
     return "require"  # "require" and every unknown value: fail closed
 
 
-SHOWN_LIMIT = 200
 # Escaped in a question: controls, format (bidi), separators, private use and unassigned.
 HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs"})
 
@@ -103,9 +102,9 @@ def _shown_char(c: str) -> str:
 
 def shown(text: str) -> str:
     """Quote a caller-chosen value for a question so it cannot fake another line, close its quotes
-    early or reorder what the person reads; a very long value is cut with an ellipsis."""
-    cut = text if len(text) <= SHOWN_LIMIT else text[:SHOWN_LIMIT] + "…"
-    return '"' + "".join(_shown_char(c) for c in cut) + '"'
+    early or reorder what the person reads. Never cut: the value is the target (paths are capped
+    at 500 characters by the argument model)."""
+    return '"' + "".join(_shown_char(c) for c in text) + '"'
 
 
 def can_ask(context: Any) -> bool:
