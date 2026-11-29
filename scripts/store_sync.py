@@ -842,9 +842,13 @@ def put_file(
         raise SyncError("--media-type must not be empty")
     content = read_source(source)
     if media_type is None and if_version:
-        current = client.list_all(space, prefix=path).get(path)
-        if current:
-            media_type = current.get("media_type")
+        # The history of exactly this path is metadata only; a prefix listing would page
+        # through every document under path/ as well.
+        versions = client._call(
+            "GET", "/api/v1/store/history", {"space": space, "path": path}
+        )["versions"]
+        if versions and not versions[-1].get("deleted"):
+            media_type = versions[-1].get("media_type")
     result = client.put(
         space, path, content, if_version=if_version, media_type=media_type
     )
