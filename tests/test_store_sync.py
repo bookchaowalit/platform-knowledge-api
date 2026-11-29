@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -791,3 +792,77 @@ def test_revert_keeps_the_media_type_of_the_restored_version(
     store_sync.revert(client, SPACE, "notes", 1)
     _body, meta = client.get_document(SPACE, "notes")
     assert meta["media_type"] == "text/markdown"
+
+
+def test_get_and_put_round_trip_one_document_through_a_file(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "reg/hub.json", b'{"a": 1}', if_version=0)
+    out = tmp_path / "work" / "hub.json"
+    assert store_sync.get_file(client, SPACE, "reg/hub.json", out) == 1
+    assert out.read_bytes() == b'{"a": 1}'
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    out.write_bytes(b'{"a": 2}')
+    assert store_sync.put_file(client, SPACE, "reg/hub.json", out, if_version=1) == 2
+    assert client.get(SPACE, "reg/hub.json") == b'{"a": 2}'
+    # An old version can be fetched too.
+    assert store_sync.get_file(client, SPACE, "reg/hub.json", out, version=1) == 1
+    assert out.read_bytes() == b'{"a": 1}'
+
+
+def test_put_refuses_a_stale_version_and_writes_nothing(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "a.md", b"one", if_version=0)
+    client.put(SPACE, "a.md", b"two", if_version=1)
+    source = tmp_path / "a.md"
+    source.write_bytes(b"mine")
+    with pytest.raises(store_sync.SyncError, match="409"):
+        store_sync.put_file(client, SPACE, "a.md", source, if_version=1)
+    assert client.get(SPACE, "a.md") == b"two"
+    with pytest.raises(store_sync.SyncError, match="409"):
+        store_sync.put_file(client, SPACE, "a.md", source, if_version=0)
+
+
+def test_get_and_put_refuse_unsafe_paths_and_large_files(
+    api: KnowledgeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for(api)
+    source = tmp_path / "f"
+    source.write_bytes(b"12345")
+    with pytest.raises(store_sync.SyncError, match="refused path"):
+        store_sync.put_file(client, SPACE, "../x.md", source, if_version=0)
+    with pytest.raises(store_sync.SyncError, match="refused path"):
+        store_sync.get_file(client, SPACE, "keys/id.pem", tmp_path / "o")
+    monkeypatch.setattr(store_sync, "MAX_DOCUMENT_BYTES", 4)
+    with pytest.raises(store_sync.SyncError, match="larger than"):
+        store_sync.put_file(client, SPACE, "f.md", source, if_version=0)
+
+
+def test_the_cli_gets_and_puts(
+    api: KnowledgeApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(store_sync, "connect", lambda: client_for(api))
+    source = tmp_path / "doc.json"
+    source.write_bytes(b"[]")
+    put = ["put", "--path", "d.json", "--file", str(source)]
+    assert (
+        store_sync.main([*put, "--if-version", "0", "--media-type", "application/json"])
+        == 0
+    )
+    assert "as version 1" in capsys.readouterr().out
+    assert store_sync.main([*put, "--if-version", "0"]) == 2  # exists: refused
+    assert "409" in capsys.readouterr().err
+    out = tmp_path / "copy.json"
+    assert store_sync.main(["get", "--path", "d.json", "--out", str(out)]) == 0
+    assert "version 1" in capsys.readouterr().out
+    assert out.read_bytes() == b"[]"
+    with pytest.raises(SystemExit):
+        store_sync.main(put)  # no --if-version
+    with pytest.raises(SystemExit):
+        store_sync.main(["get", "--path", "d.json"])

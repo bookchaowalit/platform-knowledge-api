@@ -6,6 +6,8 @@
     uv run python scripts/store_sync.py pull   --space knowledge-base --out DIR [--manifest FILE]
     uv run python scripts/store_sync.py commit --space architecture-docs --root DIR --manifest FILE [--dry-run]
     uv run python scripts/store_sync.py revert --space architecture-docs --path PATH --version N
+    uv run python scripts/store_sync.py get    --space knowledge-base --path PATH --out FILE [--version N]
+    uv run python scripts/store_sync.py put    --space knowledge-base --path PATH --file FILE --if-version N
 
 ``push`` uploads Git-tracked files of DIR (plus every file under each ``--include``
 directory, for git-ignored content such as private diary entries) and skips files whose
@@ -16,6 +18,9 @@ sha256 already matches. ``verify`` proves parity: missing, different and extra p
 manifest, each with the recorded version as ``if_version``: a document someone else changed in the
 meantime is refused, never overwritten, and nothing is written when any document conflicts or is
 too large. ``revert`` writes an old version of one document back as a new version.
+``get`` saves one document to a local file (mode 0600) and prints its version; ``put`` writes a
+local file back with that version as ``if_version`` (0 creates only), so a large document can be
+edited without passing its body through an agent's context.
 
 Tokens are minted like the knowledge MCP's (``EMPIRE_KNOWLEDGE_API``,
 ``SOLO_WEB_PUBLIC_ORIGIN`` and the owner key files); nothing secret is printed, and no
@@ -741,6 +746,48 @@ def revert(client: StoreClient, space: str, path: str, version: int) -> int:
     return int(result["document"]["version"])
 
 
+def checked(path: str) -> None:
+    try:
+        check_path(path)
+    except StoreError as exc:
+        raise SyncError(f"refused path: {exc}") from None
+
+
+def get_file(
+    client: StoreClient, space: str, path: str, out: Path, *, version: int | None = None
+) -> int:
+    """Save one document (or one old version) to ``out`` as private bytes; returns its version."""
+    checked(path)
+    content, meta = client.get_document(space, path, version=version)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+    os.chmod(out, 0o600)
+    return int(meta["version"])
+
+
+def put_file(
+    client: StoreClient,
+    space: str,
+    path: str,
+    source: Path,
+    *,
+    if_version: int,
+    media_type: str | None = None,
+) -> int:
+    """Write ``source`` as ``path`` only if the store is still at ``if_version``; returns the
+    new version. A conflict is refused by the store and nothing is written."""
+    checked(path)
+    content = source.read_bytes()
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise SyncError(f"{path}: larger than {MAX_DOCUMENT_BYTES} bytes")
+    result = client.put(
+        space, path, content, if_version=if_version, media_type=media_type
+    )
+    return int(result["document"]["version"])
+
+
 def connect() -> StoreClient:
     import knowledge_mcp as mcp
 
@@ -791,7 +838,7 @@ def report_commit(plan: CommitPlan, *, dry_run: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync documents with the hosted store")
     parser.add_argument(
-        "command", choices=["push", "verify", "pull", "commit", "revert"]
+        "command", choices=["push", "verify", "pull", "commit", "revert", "get", "put"]
     )
     parser.add_argument("--space", default="knowledge-base")
     parser.add_argument("--root", type=Path, help="source directory (push, verify)")
@@ -820,8 +867,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="commit: JSON {path: sha256}, the frozen set to write (nothing else)",
     )
-    parser.add_argument("--path", help="revert: the document")
-    parser.add_argument("--version", type=int, help="revert: the version to restore")
+    parser.add_argument("--path", help="revert, get, put: the document")
+    parser.add_argument(
+        "--version",
+        type=int,
+        help="revert: the version to restore; get: an old version",
+    )
+    parser.add_argument("--file", type=Path, help="put: the local file to write")
+    parser.add_argument(
+        "--if-version",
+        type=int,
+        help="put: the version you read (0 = create only)",
+    )
+    parser.add_argument("--media-type", help="put: media type of a new document")
     parser.add_argument(
         "--prune",
         action="store_true",
@@ -843,6 +901,27 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("revert needs --path and --version")
             new = revert(client, args.space, args.path, args.version)
             print(f"reverted {args.path} to version {args.version} as version {new}")
+            return 0
+        if args.command == "get":
+            if not args.path or not args.out:
+                parser.error("get needs --path and --out")
+            got = get_file(
+                client, args.space, args.path, args.out, version=args.version
+            )
+            print(f"saved {args.path} version {got}")
+            return 0
+        if args.command == "put":
+            if not args.path or not args.file or args.if_version is None:
+                parser.error("put needs --path, --file and --if-version")
+            new = put_file(
+                client,
+                args.space,
+                args.path,
+                args.file,
+                if_version=args.if_version,
+                media_type=args.media_type,
+            )
+            print(f"wrote {args.path} as version {new}")
             return 0
         if args.command == "commit":
             if not args.root or not args.manifest:
