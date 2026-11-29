@@ -896,6 +896,19 @@ def test_put_refuses_secret_or_symlinked_sources(
     (keys / "notes.md").write_bytes(b"k")
     with pytest.raises(store_sync.SyncError, match="refused source name"):
         store_sync.put_file(client, SPACE, "notes.md", keys / "notes.md", if_version=0)
+    for name in ("client.env", "prod.env.local"):
+        (tmp_path / name).write_bytes(b"URL=x")
+        with pytest.raises(store_sync.SyncError, match="refused source name"):
+            store_sync.put_file(
+                client, SPACE, "notes.md", tmp_path / name, if_version=0
+            )
+    hidden = tmp_path / ".config"
+    hidden.mkdir()
+    (hidden / "settings.json").write_bytes(b"{}")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(
+            client, SPACE, "notes.md", hidden / "settings.json", if_version=0
+        )
     link = tmp_path / "harmless.md"
     link.symlink_to(env)
     with pytest.raises(store_sync.SyncError, match="not a regular file"):

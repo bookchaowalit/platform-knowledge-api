@@ -35,6 +35,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -775,10 +776,13 @@ def get_file(
     return int(meta["version"])
 
 
+LOCAL_ENV_RE = re.compile(r"^.*\.env(\..*)?$", re.IGNORECASE)
+
+
 def read_source(source: Path) -> bytes:
     """The bytes of a local file to upload. Refused like ``push`` refuses files: a symlink
-    anywhere on the way, anything but a regular file, a secret-looking name in any folder of
-    the real path, or more than ``MAX_DOCUMENT_BYTES`` (read at most one byte past the cap)."""
+    anywhere on the way, anything but a regular file, a secret-looking, hidden or env-file
+    name in any folder of the real path, or more than ``MAX_DOCUMENT_BYTES`` (read at most one byte past the cap)."""
     given = Path(os.path.abspath(source))
     if given.resolve() != given or not given.is_file():
         raise SyncError(f"{source}: not a regular file (symlinks are refused)")
@@ -787,6 +791,10 @@ def read_source(source: Path) -> bytes:
             check_path(segment)
         except StoreError:
             raise SyncError(f"{source}: refused source name {segment!r}") from None
+        # A local source is any file the caller names, so refuse more than store paths do:
+        # hidden files and folders (~/.config, ~/.claude) and env files such as client.env.
+        if segment.startswith(".") or LOCAL_ENV_RE.match(segment):
+            raise SyncError(f"{source}: refused source name {segment!r}")
     with given.open("rb") as handle:
         content = handle.read(MAX_DOCUMENT_BYTES + 1)
     if len(content) > MAX_DOCUMENT_BYTES:
