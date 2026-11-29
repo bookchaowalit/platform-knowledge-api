@@ -14,7 +14,7 @@ from knowledge_mcp import build_server
 
 ARGS = {"path": "notes/a.md", "if_version": 2}
 QUESTION = (
-    "Delete knowledge-base/notes/a.md at version 2? "
+    'Delete "knowledge-base/notes/a.md" at version 2? '
     "Its history is kept and it can be written again."
 )
 Callback = Any  # an mcp elicitation callback, or None for a client without forms
@@ -132,3 +132,12 @@ def test_the_delete_schema_has_no_confirmation_argument() -> None:
     schema = anyio.run(go)
     assert "confirmation" not in schema["properties"]
     assert schema["additionalProperties"] is False
+
+
+def test_a_path_cannot_fake_lines_or_reorder_the_question() -> None:
+    from knowledge_mcp import shown
+
+    # A newline would add a fake line; U+202E (RLO) would reorder what the person reads.
+    assert shown("notes/a.md\nVersion 1") == '"notes/a.md\\u000aVersion 1"'
+    assert shown("x‮gnp.md") == '"x\\u202egnp.md"'
+    assert shown("บันทึก/ก.md") == '"บันทึก/ก.md"'  # ordinary letters stay readable

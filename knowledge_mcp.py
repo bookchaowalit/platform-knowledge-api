@@ -25,6 +25,7 @@ import inspect
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from collections.abc import Callable
@@ -85,6 +86,16 @@ def confirm_mode(environ: Any = None) -> ConfirmMode:
     if value == "off":
         return "off"
     return "require"  # "require" and every unknown value: fail closed
+
+
+def shown(text: str) -> str:
+    """Quote a caller-chosen value for a question; control and format characters (newlines, bidi
+    overrides) are escaped, so the value cannot fake another line or reorder what the person reads."""
+    safe = "".join(
+        f"\\u{ord(c):04x}" if unicodedata.category(c) in ("Cc", "Cf") else c
+        for c in text
+    )
+    return f'"{safe}"'
 
 
 def can_ask(context: Any) -> bool:
@@ -593,7 +604,7 @@ def build_server(
         "Asks the person first when the client supports forms.",
         write=True,
         confirm=lambda a: (
-            f"Delete {a.space}/{a.path} at version {a.if_version}? "
+            f"Delete {shown(a.space + '/' + a.path)} at version {a.if_version}? "
             "Its history is kept and it can be written again."
         ),
     )
