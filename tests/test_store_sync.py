@@ -866,3 +866,56 @@ def test_the_cli_gets_and_puts(
         store_sync.main(put)  # no --if-version
     with pytest.raises(SystemExit):
         store_sync.main(["get", "--path", "d.json"])
+
+
+def test_get_never_writes_content_into_an_existing_readable_file(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "a.md", b"private", if_version=0)
+    (tmp_path / "work").mkdir()
+    out = tmp_path / "work" / "a.md"
+    out.write_bytes(b"old")
+    out.chmod(0o644)
+    store_sync.get_file(client, SPACE, "a.md", out)
+    assert out.read_bytes() == b"private"
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert [p.name for p in out.parent.iterdir()] == ["a.md"]  # no temporary file left
+
+
+def test_put_refuses_secret_or_symlinked_sources(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    env = tmp_path / ".env"
+    env.write_bytes(b"TOKEN=x")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(client, SPACE, "notes.md", env, if_version=0)
+    keys = tmp_path / ".ssh"
+    keys.mkdir()
+    (keys / "notes.md").write_bytes(b"k")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(client, SPACE, "notes.md", keys / "notes.md", if_version=0)
+    link = tmp_path / "harmless.md"
+    link.symlink_to(env)
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client, SPACE, "notes.md", link, if_version=0)
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client, SPACE, "notes.md", tmp_path, if_version=0)
+    assert client.list_all(SPACE) == {}
+
+
+def test_put_keeps_the_media_type_of_an_existing_document(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "notes", b"# hi", if_version=0, media_type="text/markdown")
+    out = tmp_path / "notes.md"
+    version = store_sync.get_file(client, SPACE, "notes", out)
+    out.write_bytes(b"# hi again")
+    store_sync.put_file(client, SPACE, "notes", out, if_version=version)
+    assert client.list_all(SPACE)["notes"]["media_type"] == "text/markdown"
+    store_sync.put_file(
+        client, SPACE, "notes", out, if_version=2, media_type="text/plain"
+    )
+    assert client.list_all(SPACE)["notes"]["media_type"] == "text/plain"

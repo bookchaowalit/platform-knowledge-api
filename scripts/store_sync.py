@@ -756,15 +756,42 @@ def checked(path: str) -> None:
 def get_file(
     client: StoreClient, space: str, path: str, out: Path, *, version: int | None = None
 ) -> int:
-    """Save one document (or one old version) to ``out`` as private bytes; returns its version."""
+    """Save one document (or one old version) to ``out`` as private bytes; returns its version.
+    The bytes go to a temporary file that is 0600 from creation and then replace ``out``, so an
+    existing readable file at ``out`` never holds the content, not even briefly."""
     checked(path)
     content, meta = client.get_document(space, path, version=version)
+    out = Path(os.path.abspath(out))
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(content)
-    os.chmod(out, 0o600)
+    fd, temp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(temp, out)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+        raise
     return int(meta["version"])
+
+
+def read_source(source: Path) -> bytes:
+    """The bytes of a local file to upload. Refused like ``push`` refuses files: a symlink
+    anywhere on the way, anything but a regular file, a secret-looking name in any folder of
+    the real path, or more than ``MAX_DOCUMENT_BYTES`` (read at most one byte past the cap)."""
+    given = Path(os.path.abspath(source))
+    if given.resolve() != given or not given.is_file():
+        raise SyncError(f"{source}: not a regular file (symlinks are refused)")
+    for segment in given.parts[1:]:
+        try:
+            check_path(segment)
+        except StoreError:
+            raise SyncError(f"{source}: refused source name {segment!r}") from None
+    with given.open("rb") as handle:
+        content = handle.read(MAX_DOCUMENT_BYTES + 1)
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise SyncError(f"{source}: larger than {MAX_DOCUMENT_BYTES} bytes")
+    return content
 
 
 def put_file(
@@ -777,11 +804,14 @@ def put_file(
     media_type: str | None = None,
 ) -> int:
     """Write ``source`` as ``path`` only if the store is still at ``if_version``; returns the
-    new version. A conflict is refused by the store and nothing is written."""
+    new version. A conflict is refused by the store and nothing is written. Without
+    ``media_type`` an existing document keeps the media type it has."""
     checked(path)
-    content = source.read_bytes()
-    if len(content) > MAX_DOCUMENT_BYTES:
-        raise SyncError(f"{path}: larger than {MAX_DOCUMENT_BYTES} bytes")
+    content = read_source(source)
+    if media_type is None and if_version:
+        current = client.list_all(space, prefix=path).get(path)
+        if current:
+            media_type = current.get("media_type")
     result = client.put(
         space, path, content, if_version=if_version, media_type=media_type
     )
