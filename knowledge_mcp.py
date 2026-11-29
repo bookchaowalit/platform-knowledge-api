@@ -88,14 +88,24 @@ def confirm_mode(environ: Any = None) -> ConfirmMode:
     return "require"  # "require" and every unknown value: fail closed
 
 
+SHOWN_LIMIT = 200
+# Escaped in a question: controls, format (bidi), separators, private use and unassigned.
+HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs"})
+
+
+def _shown_char(c: str) -> str:
+    if c in ('"', "\\"):
+        return "\\" + c  # a quote cannot close the value early
+    if c != " " and unicodedata.category(c) in HIDDEN_CATEGORIES:
+        return f"\\u{ord(c):04x}"
+    return c
+
+
 def shown(text: str) -> str:
-    """Quote a caller-chosen value for a question; control and format characters (newlines, bidi
-    overrides) are escaped, so the value cannot fake another line or reorder what the person reads."""
-    safe = "".join(
-        f"\\u{ord(c):04x}" if unicodedata.category(c) in ("Cc", "Cf") else c
-        for c in text
-    )
-    return f'"{safe}"'
+    """Quote a caller-chosen value for a question so it cannot fake another line, close its quotes
+    early or reorder what the person reads; a very long value is cut with an ellipsis."""
+    cut = text if len(text) <= SHOWN_LIMIT else text[:SHOWN_LIMIT] + "…"
+    return '"' + "".join(_shown_char(c) for c in cut) + '"'
 
 
 def can_ask(context: Any) -> bool:

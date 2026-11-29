@@ -141,3 +141,12 @@ def test_a_path_cannot_fake_lines_or_reorder_the_question() -> None:
     assert shown("notes/a.md\nVersion 1") == '"notes/a.md\\u000aVersion 1"'
     assert shown("x‮gnp.md") == '"x\\u202egnp.md"'
     assert shown("บันทึก/ก.md") == '"บันทึก/ก.md"'  # ordinary letters stay readable
+
+
+def test_a_path_cannot_close_its_quotes_or_hide_in_odd_spaces() -> None:
+    from knowledge_mcp import shown
+
+    assert shown('a.md" at version 9? "x') == '"a.md\\" at version 9? \\"x"'
+    assert shown("a\\b") == '"a\\\\b"'
+    assert shown("a\u2028b\u00a0c d") == '"a\\u2028b\\u00a0c d"'  # line sep, nbsp; a space stays
+    assert shown("x" * 300) == '"' + "x" * 200 + '…"'
