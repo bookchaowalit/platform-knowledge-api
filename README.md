@@ -74,7 +74,17 @@ uv run python scripts/store_sync.py pull   --out /tmp/knowledge-base-snapshot
 uv run python scripts/store_sync.py pull   --out /tmp/kb-new --reuse /tmp/knowledge-base-snapshot
 # A mirror of a Git checkout (architecture-docs CI does this on every push to main):
 uv run python scripts/store_sync.py push --space architecture-docs --root ../architecture-docs --prune
+# Edit one large document without passing it through an agent: get, edit locally, put back
+uv run python scripts/store_sync.py get --path registries/artifact-hub.json --out /tmp/hub.json
+uv run python scripts/store_sync.py put --path registries/artifact-hub.json --file /tmp/hub.json --if-version 7
 ```
+
+`get` prints the version it saved (the file is mode 0600); `put` needs that version as
+`--if-version` (0 creates only) and is refused with 409 if someone wrote since; an existing
+document keeps its media type unless `--media-type` is given. The source file must be a regular
+file whose path has no hidden, env-file or secret-looking name (`.config/`, `client.env`, `*.pem`).
+Outside the MCP the token issuer `SOLO_WEB_PUBLIC_ORIGIN` comes from the environment or, if unset,
+from `client.env` (read as data, mode 0600 required).
 
 `--prune` deletes store documents that are no longer in the source, before it writes, so a
 file that became a folder frees its name; deleted versions stay in the history.

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -791,3 +793,191 @@ def test_revert_keeps_the_media_type_of_the_restored_version(
     store_sync.revert(client, SPACE, "notes", 1)
     _body, meta = client.get_document(SPACE, "notes")
     assert meta["media_type"] == "text/markdown"
+
+
+def test_get_and_put_round_trip_one_document_through_a_file(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "reg/hub.json", b'{"a": 1}', if_version=0)
+    out = tmp_path / "work" / "hub.json"
+    assert store_sync.get_file(client, SPACE, "reg/hub.json", out) == 1
+    assert out.read_bytes() == b'{"a": 1}'
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    out.write_bytes(b'{"a": 2}')
+    assert store_sync.put_file(client, SPACE, "reg/hub.json", out, if_version=1) == 2
+    assert client.get(SPACE, "reg/hub.json") == b'{"a": 2}'
+    # An old version can be fetched too.
+    assert store_sync.get_file(client, SPACE, "reg/hub.json", out, version=1) == 1
+    assert out.read_bytes() == b'{"a": 1}'
+
+
+def test_put_refuses_a_stale_version_and_writes_nothing(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "a.md", b"one", if_version=0)
+    client.put(SPACE, "a.md", b"two", if_version=1)
+    source = tmp_path / "a.md"
+    source.write_bytes(b"mine")
+    with pytest.raises(store_sync.SyncError, match="409"):
+        store_sync.put_file(client, SPACE, "a.md", source, if_version=1)
+    assert client.get(SPACE, "a.md") == b"two"
+    with pytest.raises(store_sync.SyncError, match="409"):
+        store_sync.put_file(client, SPACE, "a.md", source, if_version=0)
+
+
+def test_get_and_put_refuse_unsafe_paths_and_large_files(
+    api: KnowledgeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for(api)
+    source = tmp_path / "f"
+    source.write_bytes(b"12345")
+    with pytest.raises(store_sync.SyncError, match="refused path"):
+        store_sync.put_file(client, SPACE, "../x.md", source, if_version=0)
+    with pytest.raises(store_sync.SyncError, match="refused path"):
+        store_sync.get_file(client, SPACE, "keys/id.pem", tmp_path / "o")
+    monkeypatch.setattr(store_sync, "MAX_DOCUMENT_BYTES", 4)
+    with pytest.raises(store_sync.SyncError, match="larger than"):
+        store_sync.put_file(client, SPACE, "f.md", source, if_version=0)
+
+
+def test_the_cli_gets_and_puts(
+    api: KnowledgeApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(store_sync, "connect", lambda: client_for(api))
+    source = tmp_path / "doc.json"
+    source.write_bytes(b"[]")
+    put = ["put", "--path", "d.json", "--file", str(source)]
+    assert (
+        store_sync.main([*put, "--if-version", "0", "--media-type", "application/json"])
+        == 0
+    )
+    assert "as version 1" in capsys.readouterr().out
+    assert store_sync.main([*put, "--if-version", "0"]) == 2  # exists: refused
+    assert "409" in capsys.readouterr().err
+    out = tmp_path / "copy.json"
+    assert store_sync.main(["get", "--path", "d.json", "--out", str(out)]) == 0
+    assert "version 1" in capsys.readouterr().out
+    assert out.read_bytes() == b"[]"
+    with pytest.raises(SystemExit):
+        store_sync.main(put)  # no --if-version
+    with pytest.raises(SystemExit):
+        store_sync.main(["get", "--path", "d.json"])
+
+
+def test_get_never_writes_content_into_an_existing_readable_file(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "a.md", b"private", if_version=0)
+    (tmp_path / "work").mkdir()
+    out = tmp_path / "work" / "a.md"
+    out.write_bytes(b"old")
+    out.chmod(0o644)
+    store_sync.get_file(client, SPACE, "a.md", out)
+    assert out.read_bytes() == b"private"
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert [p.name for p in out.parent.iterdir()] == ["a.md"]  # no temporary file left
+
+
+def test_put_refuses_secret_or_symlinked_sources(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    env = tmp_path / ".env"
+    env.write_bytes(b"TOKEN=x")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(client, SPACE, "notes.md", env, if_version=0)
+    keys = tmp_path / ".ssh"
+    keys.mkdir()
+    (keys / "notes.md").write_bytes(b"k")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(client, SPACE, "notes.md", keys / "notes.md", if_version=0)
+    for name in ("client.env", "prod.env.local"):
+        (tmp_path / name).write_bytes(b"URL=x")
+        with pytest.raises(store_sync.SyncError, match="refused source name"):
+            store_sync.put_file(
+                client, SPACE, "notes.md", tmp_path / name, if_version=0
+            )
+    hidden = tmp_path / ".config"
+    hidden.mkdir()
+    (hidden / "settings.json").write_bytes(b"{}")
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(
+            client, SPACE, "notes.md", hidden / "settings.json", if_version=0
+        )
+    link = tmp_path / "harmless.md"
+    link.symlink_to(env)  # the real path is .env
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
+        store_sync.put_file(client, SPACE, "notes.md", link, if_version=0)
+    plain = tmp_path / "plain.md"
+    plain.write_bytes(b"ok")
+    other = tmp_path / "other.md"
+    other.symlink_to(plain)  # the file itself is a symlink
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client, SPACE, "notes.md", other, if_version=0)
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client, SPACE, "notes.md", tmp_path, if_version=0)
+    assert client.list_all(SPACE) == {}
+
+
+def test_put_keeps_the_media_type_of_an_existing_document(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    client.put(SPACE, "notes", b"# hi", if_version=0, media_type="text/markdown")
+    out = tmp_path / "notes.md"
+    version = store_sync.get_file(client, SPACE, "notes", out)
+    out.write_bytes(b"# hi again")
+    store_sync.put_file(client, SPACE, "notes", out, if_version=version)
+    assert client.list_all(SPACE)["notes"]["media_type"] == "text/markdown"
+    store_sync.put_file(
+        client, SPACE, "notes", out, if_version=2, media_type="text/plain"
+    )
+    assert client.list_all(SPACE)["notes"]["media_type"] == "text/plain"
+
+
+def test_put_accepts_a_symlinked_parent_folder_and_get_takes_long_names(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "tmp").symlink_to(real)  # like macOS /tmp -> /private/tmp
+    source = tmp_path / "tmp" / "hub.json"
+    source.write_bytes(b"[]")
+    assert store_sync.put_file(client, SPACE, "hub.json", source, if_version=0) == 1
+    long_out = real / ("n" * 250)
+    assert store_sync.get_file(client, SPACE, "hub.json", long_out) == 1
+    assert long_out.read_bytes() == b"[]"
+
+
+def test_connect_takes_the_issuer_from_client_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import knowledge_mcp as mcp
+
+    config = tmp_path / "client.env"
+    config.write_text(
+        "EMPIRE_KNOWLEDGE_API=https://kb.example\n"
+        "SOLO_WEB_PUBLIC_ORIGIN='https://web.example'\n",
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    monkeypatch.setenv("EMPIRE_CLIENT_CONFIG", str(config))
+    monkeypatch.delenv("EMPIRE_KNOWLEDGE_API", raising=False)
+    monkeypatch.delenv("SOLO_WEB_PUBLIC_ORIGIN", raising=False)
+    monkeypatch.setattr(mcp, "mint", lambda **_: "token")
+    store_sync.connect()
+    assert os.environ["SOLO_WEB_PUBLIC_ORIGIN"] == "https://web.example"
+
+
+def test_put_refuses_a_fifo_without_hanging(api: KnowledgeApi, tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe.md"
+    os.mkfifo(fifo)
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client_for(api), SPACE, "pipe.md", fifo, if_version=0)

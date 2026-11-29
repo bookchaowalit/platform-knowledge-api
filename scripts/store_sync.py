@@ -6,6 +6,8 @@
     uv run python scripts/store_sync.py pull   --space knowledge-base --out DIR [--manifest FILE]
     uv run python scripts/store_sync.py commit --space architecture-docs --root DIR --manifest FILE [--dry-run]
     uv run python scripts/store_sync.py revert --space architecture-docs --path PATH --version N
+    uv run python scripts/store_sync.py get    --space knowledge-base --path PATH --out FILE [--version N]
+    uv run python scripts/store_sync.py put    --space knowledge-base --path PATH --file FILE --if-version N
 
 ``push`` uploads Git-tracked files of DIR (plus every file under each ``--include``
 directory, for git-ignored content such as private diary entries) and skips files whose
@@ -16,6 +18,9 @@ sha256 already matches. ``verify`` proves parity: missing, different and extra p
 manifest, each with the recorded version as ``if_version``: a document someone else changed in the
 meantime is refused, never overwritten, and nothing is written when any document conflicts or is
 too large. ``revert`` writes an old version of one document back as a new version.
+``get`` saves one document to a local file (mode 0600) and prints its version; ``put`` writes a
+local file back with that version as ``if_version`` (0 creates only), so a large document can be
+edited without passing its body through an agent's context.
 
 Tokens are minted like the knowledge MCP's (``EMPIRE_KNOWLEDGE_API``,
 ``SOLO_WEB_PUBLIC_ORIGIN`` and the owner key files); nothing secret is printed, and no
@@ -30,6 +35,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -741,11 +747,116 @@ def revert(client: StoreClient, space: str, path: str, version: int) -> int:
     return int(result["document"]["version"])
 
 
+def checked(path: str) -> None:
+    try:
+        check_path(path)
+    except StoreError as exc:
+        raise SyncError(f"refused path: {exc}") from None
+
+
+def get_file(
+    client: StoreClient, space: str, path: str, out: Path, *, version: int | None = None
+) -> int:
+    """Save one document (or one old version) to ``out`` as private bytes; returns its version.
+    The bytes go to a temporary file that is 0600 from creation and then replace ``out``, so an
+    existing readable file at ``out`` never holds the content, not even briefly."""
+    checked(path)
+    content, meta = client.get_document(space, path, version=version)
+    # absolute(), not abspath(): ".." is left for the file system, which follows symlinks.
+    out = out.absolute()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # The temporary file goes in the real folder, so the rename cannot cross file systems.
+    fd, temp = tempfile.mkstemp(
+        dir=os.path.realpath(out.parent), prefix=".store-sync-", suffix=".part"
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(temp, out)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+        raise
+    return int(meta["version"])
+
+
+ISSUER_KEY = "SOLO_WEB_PUBLIC_ORIGIN"
+LOCAL_ENV_RE = re.compile(r"^.*\.env(\..*)?$", re.IGNORECASE)
+
+
+def read_source(source: Path) -> bytes:
+    """The bytes of a local file to upload. Refused: a secret-looking, hidden or env-file name
+    in any folder of the given path or of the real path it resolves to (so a harmless name
+    that links to a key is caught), a symlink as the file itself, anything but a regular file
+    (checked on the descriptor that is read), or more than ``MAX_DOCUMENT_BYTES`` (read at
+    most one byte past the cap). Symlinked parent folders such as macOS ``/tmp`` are fine."""
+    given = source.absolute()
+    for candidate in (given, given.resolve()):
+        for segment in candidate.parts[1:]:
+            if segment in {".", ".."}:
+                continue
+            refused = segment.startswith(".") or LOCAL_ENV_RE.match(segment)
+            try:
+                check_path(segment)
+            except StoreError:
+                refused = True
+            if refused:
+                raise SyncError(f"{source}: refused source name {segment!r}")
+    try:
+        # O_NONBLOCK: opening a FIFO must not hang; it is then refused as not a regular file.
+        fd = os.open(
+            given,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        raise SyncError(
+            f"{source}: not a regular file (symlinks are refused)"
+        ) from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SyncError(f"{source}: not a regular file (symlinks are refused)")
+    with os.fdopen(fd, "rb") as handle:
+        content = handle.read(MAX_DOCUMENT_BYTES + 1)
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise SyncError(f"{source}: larger than {MAX_DOCUMENT_BYTES} bytes")
+    return content
+
+
+def put_file(
+    client: StoreClient,
+    space: str,
+    path: str,
+    source: Path,
+    *,
+    if_version: int,
+    media_type: str | None = None,
+) -> int:
+    """Write ``source`` as ``path`` only if the store is still at ``if_version``; returns the
+    new version. A conflict is refused by the store and nothing is written. Without
+    ``media_type`` an existing document keeps the media type it has."""
+    checked(path)
+    content = read_source(source)
+    if media_type is None and if_version:
+        current = client.list_all(space, prefix=path).get(path)
+        if current:
+            media_type = current.get("media_type")
+    result = client.put(
+        space, path, content, if_version=if_version, media_type=media_type
+    )
+    return int(result["document"]["version"])
+
+
 def connect() -> StoreClient:
     import knowledge_mcp as mcp
 
     try:
         url = mcp.api_url(mcp.URL_KEY)
+        if not (os.environ.get(ISSUER_KEY) or "").strip():
+            # The MCP gets the token issuer from its registration env; here it comes from
+            # client.env, read as data with the MCP's own parser (0600 required).
+            issuer = mcp.client_file(os.environ).get(ISSUER_KEY, "")
+            if issuer:
+                os.environ[ISSUER_KEY] = issuer
         mcp.mint()
     except mcp.ConfigError as exc:
         raise SyncError(str(exc)) from None
@@ -791,7 +902,7 @@ def report_commit(plan: CommitPlan, *, dry_run: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync documents with the hosted store")
     parser.add_argument(
-        "command", choices=["push", "verify", "pull", "commit", "revert"]
+        "command", choices=["push", "verify", "pull", "commit", "revert", "get", "put"]
     )
     parser.add_argument("--space", default="knowledge-base")
     parser.add_argument("--root", type=Path, help="source directory (push, verify)")
@@ -820,8 +931,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="commit: JSON {path: sha256}, the frozen set to write (nothing else)",
     )
-    parser.add_argument("--path", help="revert: the document")
-    parser.add_argument("--version", type=int, help="revert: the version to restore")
+    parser.add_argument("--path", help="revert, get, put: the document")
+    parser.add_argument(
+        "--version",
+        type=int,
+        help="revert: the version to restore; get: an old version",
+    )
+    parser.add_argument("--file", type=Path, help="put: the local file to write")
+    parser.add_argument(
+        "--if-version",
+        type=int,
+        help="put: the version you read (0 = create only)",
+    )
+    parser.add_argument("--media-type", help="put: media type of a new document")
     parser.add_argument(
         "--prune",
         action="store_true",
@@ -843,6 +965,27 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("revert needs --path and --version")
             new = revert(client, args.space, args.path, args.version)
             print(f"reverted {args.path} to version {args.version} as version {new}")
+            return 0
+        if args.command == "get":
+            if not args.path or not args.out:
+                parser.error("get needs --path and --out")
+            got = get_file(
+                client, args.space, args.path, args.out, version=args.version
+            )
+            print(f"saved {args.path} version {got}")
+            return 0
+        if args.command == "put":
+            if not args.path or not args.file or args.if_version is None:
+                parser.error("put needs --path, --file and --if-version")
+            new = put_file(
+                client,
+                args.space,
+                args.path,
+                args.file,
+                if_version=args.if_version,
+                media_type=args.media_type,
+            )
+            print(f"wrote {args.path} as version {new}")
             return 0
         if args.command == "commit":
             if not args.root or not args.manifest:
