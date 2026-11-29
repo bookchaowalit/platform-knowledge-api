@@ -247,9 +247,77 @@ def test_one_time_confirmations_expire() -> None:
 
     now = [0.0]
     guard = OneTimeConfirmations(ttl=10, clock=lambda: now[0])
-    guard.arm("k")
-    assert guard.consume("k") is True
-    assert guard.consume("k") is False
-    guard.arm("k")
+    assert guard.use("t") is True
+    assert guard.use("t") is False
     now[0] = 11
-    assert guard.consume("k") is False
+    assert (
+        guard.use("t") is True
+    )  # forgotten after the TTL; the SDK state expired by then
+
+
+def test_an_old_form_answer_cannot_stand_in_for_a_new_form() -> None:
+    from mcp.types import InputRequiredResult
+
+    codes = [503, 200]
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        return httpx.Response(codes.pop(0) if codes else 200, json={"ok": True})
+
+    srv = build_server(
+        httpx.Client(
+            transport=httpx.MockTransport(handle), base_url="https://api.test"
+        ),
+        lambda: "r",
+        write_token=lambda: "w",
+        read_only=False,
+    ).server
+    replies: list[str] = []
+
+    async def go() -> None:
+        forms = answer("accept", {"confirm": True}, [])
+        async with Client(srv, mode="2026-07-28", elicitation_callback=forms) as c:
+
+            async def ask() -> tuple[str | None, dict]:
+                first = await c.session.call_tool(
+                    "knowledge.store.delete", ARGS, allow_input_required=True
+                )
+                assert isinstance(first, InputRequiredResult)
+                assert first.input_requests
+                key = next(iter(first.input_requests))
+                yes = {key: ElicitResult(action="accept", content={"confirm": True})}
+                return first.request_state, yes
+
+            async def send(state: str | None, yes: dict) -> None:
+                result = await c.session.call_tool(
+                    "knowledge.store.delete",
+                    ARGS,
+                    input_responses=yes,
+                    request_state=state,
+                    allow_input_required=True,
+                )
+                replies.append(
+                    " ".join(getattr(p, "text", "") for p in result.content)  # type: ignore[union-attr]
+                )
+
+            old_state, old_yes = await ask()
+            await send(old_state, old_yes)  # 503
+            new_state, new_yes = await ask()  # the same document is asked about again
+            assert new_state != old_state
+            await send(old_state, old_yes)  # the first form's answer: refused
+            await send(new_state, new_yes)  # the new form's answer: deletes
+
+    anyio.run(go)
+    assert sent == ["DELETE", "DELETE"]
+    assert "503" in replies[0]
+    assert "cancelled: confirmation already used" in replies[1]
+    assert "cancelled" not in replies[2]
+
+
+def test_default_ignorable_characters_are_shown() -> None:
+    from knowledge_mcp import shown
+
+    assert shown("a\u034fb.md") == '"a\\u034fb.md"'  # combining grapheme joiner
+    assert shown("a\u3164b") == '"a\\u3164b"'  # hangul filler
+    assert shown("a\U000e0100b") == '"a\\U000e0100b"'

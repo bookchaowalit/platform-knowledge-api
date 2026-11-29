@@ -21,8 +21,8 @@ audience or which scope. Tools take no identity arguments, and unknown arguments
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import inspect
-import json
 import os
 import re
 import time
@@ -40,6 +40,7 @@ from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Elicit, Resolve
+from mcp.server.request_state import AESGCMRequestStateCodec, RequestStateSecurity
 from mcp.types import CallToolResult, InputRequiredResult
 from mcp_types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -97,8 +98,18 @@ HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs"})
 RTL_CLASSES = frozenset({"R", "AL"})
 
 
-def _is_variation_selector(code: int) -> bool:
-    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+# Unicode Default_Ignorable_Code_Point (DerivedCoreProperties): renderers may draw nothing.
+DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)  # fmt: skip
+
+
+def _is_ignorable(code: int) -> bool:
+    return any(low <= code <= high for low, high in DEFAULT_IGNORABLE)
 
 
 def _shown_char(c: str) -> str:
@@ -108,7 +119,7 @@ def _shown_char(c: str) -> str:
     if c != " " and (
         unicodedata.category(c) in HIDDEN_CATEGORIES
         or unicodedata.bidirectional(c) in RTL_CLASSES
-        or _is_variation_selector(code)
+        or _is_ignorable(code)
     ):
         # Fixed width: \\uXXXX in the BMP, \\UXXXXXXXX beyond it, so one escape never reads
         # like a shorter one followed by a hex digit.
@@ -144,36 +155,50 @@ def is_continuation(context: Any) -> bool:
     )
 
 
+# The sealed requestState token that arrived with this round, as a digest (set by the codec).
+sealed_state: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "knowledge_sealed_state", default=None
+)
+
+
 class OneTimeConfirmations:
-    """Each asked question can be answered once (platform-cellkit SPEC-003). In the 2026-07-28
-    era the answer rides back in a client-echoed ``requestState``; without this, echoing the same
-    answer again (for example after a 503) would run the action again without asking. A question
-    arms its key; the first confirmed continuation consumes it; anything after must ask again."""
+    """Each form's answer can be used once (platform-cellkit SPEC-003). In the 2026-07-28 era the
+    answer rides back in a client-echoed ``requestState``; the SDK seals every outgoing state with
+    a fresh random nonce, so each form has its own sealed token. The first confirmed round with a
+    token uses it up before the API is called; echoing that token again (for example after a 503)
+    is refused, and a new form brings a new token, so an old answer never stands in for it."""
 
     def __init__(
         self, ttl: float = 600.0, clock: Callable[[], float] = time.monotonic
     ) -> None:
-        self.ttl, self.clock = ttl, clock
-        self._armed: dict[str, float] = {}
+        self.ttl, self.clock = ttl, clock  # ttl >= the state's own TTL (600 s)
+        self._used: dict[str, float] = {}
 
-    @staticmethod
-    def key(tool: str, arguments: dict[str, Any]) -> str:
-        return (
-            tool + "\x00" + json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-        )
-
-    def arm(self, key: str) -> None:
-        self._prune()
-        self._armed[key] = self.clock() + self.ttl
-
-    def consume(self, key: str) -> bool:
-        self._prune()
-        return self._armed.pop(key, None) is not None
-
-    def _prune(self) -> None:
+    def use(self, token: str) -> bool:
+        """True the first time ``token`` is seen within the TTL, False after that."""
         now = self.clock()
-        for key in [k for k, until in self._armed.items() if until <= now]:
-            del self._armed[key]
+        for key in [k for k, until in self._used.items() if until <= now]:
+            del self._used[key]
+        if token in self._used:
+            return False
+        self._used[token] = now + self.ttl
+        return True
+
+
+class OneTimeStateCodec:
+    """The SDK's AES-GCM codec under a process-local key (what ``ephemeral()`` installs) that also
+    records which sealed token each round brought, for ``OneTimeConfirmations``."""
+
+    def __init__(self) -> None:
+        self._inner = AESGCMRequestStateCodec([os.urandom(32)])
+
+    def seal(self, payload: bytes) -> str:
+        return self._inner.seal(payload)
+
+    def unseal(self, token: str) -> bytes:
+        payload = self._inner.unseal(token)  # raises on a forged or foreign token
+        sealed_state.set(hashlib.sha256(token.encode("utf-8")).hexdigest())
+        return payload
 
 
 @dataclass
@@ -183,7 +208,6 @@ class CallState:
     arguments: dict[str, Any]
     continuation: bool = False
     confirmed: bool = False
-    tool: str = ""
 
 
 call_state: contextvars.ContextVar[CallState | None] = contextvars.ContextVar(
@@ -287,6 +311,9 @@ class StrictMCPServer(MCPServer):
     """MCPServer that validates arguments against a strict model before any tool runs."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault(
+            "request_state_security", RequestStateSecurity(codec=OneTimeStateCodec())
+        )
         super().__init__(*args, **kwargs)
         self.argument_models: dict[str, type[Strict]] = {}
         self.confirm: set[str] = set()  # tools that ask the person first
@@ -318,9 +345,7 @@ class StrictMCPServer(MCPServer):
             raise ToolFailed(
                 "invalid_arguments"
             ) from None  # never names the argument or echoes its value
-        state = CallState(
-            dict(arguments or {}), continuation=is_continuation(context), tool=name
-        )
+        state = CallState(dict(arguments or {}), continuation=is_continuation(context))
         reset = call_state.set(state)
         try:
             return await super().call_tool(name, arguments, context)
@@ -450,10 +475,12 @@ class Toolbox:
                     if state is not None:
                         # A yes that came back in requestState is used once, before the API
                         # is called, so an echoed answer never acts twice.
-                        if state.continuation and not self.server.confirmations.consume(
-                            OneTimeConfirmations.key(name, state.arguments)
-                        ):
-                            raise ToolFailed("cancelled: confirmation already used")
+                        if state.continuation:
+                            token = sealed_state.get()
+                            if token is None or not self.server.confirmations.use(
+                                token
+                            ):
+                                raise ToolFailed("cancelled: confirmation already used")
                         state.confirmed = True
                 return handler(model.model_validate(kwargs))
 
@@ -479,11 +506,7 @@ class Toolbox:
                         inspect.Parameter.KEYWORD_ONLY,
                         annotation=Annotated[
                             ElicitationResult[Confirm],
-                            Resolve(
-                                confirmation_resolver(
-                                    model, confirm, self.server.confirmations
-                                )
-                            ),
+                            Resolve(confirmation_resolver(model, confirm)),
                         ],
                     )
                 )
@@ -499,9 +522,7 @@ class Toolbox:
 
 
 def confirmation_resolver(
-    model: type[Strict],
-    question: Callable[[Any], str],
-    confirmations: OneTimeConfirmations,
+    model: type[Strict], question: Callable[[Any], str]
 ) -> Callable[..., Any]:
     """The SDK resolver: ask with a form (both protocol eras), or decide without asking."""
 
@@ -527,8 +548,6 @@ def confirmation_resolver(
             return Confirm(
                 confirm=True
             )  # ask: a client without forms deletes as before
-        if not state.continuation:
-            confirmations.arm(OneTimeConfirmations.key(state.tool, state.arguments))
         return Elicit(question(args), Confirm)
 
     return resolve_confirmation

@@ -996,3 +996,27 @@ def test_put_refuses_an_empty_media_type(api: KnowledgeApi, tmp_path: Path) -> N
         store_sync.put_file(
             client_for(api), SPACE, "a.md", source, if_version=0, media_type=" "
         )
+
+
+def test_put_with_a_version_but_no_history_reports_the_conflict(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    source = tmp_path / "a.md"
+    source.write_bytes(b"a")
+    with pytest.raises(store_sync.SyncError, match="409"):
+        store_sync.put_file(client_for(api), SPACE, "never.md", source, if_version=1)
+
+
+def test_open_checked_refuses_a_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.md").write_bytes(b"ok")
+    fd = store_sync.open_checked(real.resolve() / "a.md")
+    os.close(fd)
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "a.md").write_bytes(b"key")
+    real.rename(tmp_path / "moved")
+    real.symlink_to(secret)  # same name, now a link: the walk must not follow it
+    with pytest.raises(OSError, match=r"(?i)symbolic links|not a directory"):
+        store_sync.open_checked(real.absolute() / "a.md")

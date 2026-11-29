@@ -784,6 +784,29 @@ ISSUER_KEY = "SOLO_WEB_PUBLIC_ORIGIN"
 LOCAL_ENV_RE = re.compile(r"^.*\.env(\..*)?$", re.IGNORECASE)
 
 
+def open_checked(real: Path) -> int:
+    """Open ``real`` one folder at a time from ``/`` through directory descriptors, never
+    following a symlink (O_NOFOLLOW on every step), so a folder swapped for a link after the name
+    check cannot redirect the read. O_NONBLOCK: a FIFO does not hang the open."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    folder = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        *parents, name = real.parts[1:]
+        for part in parents:
+            step = os.open(
+                part,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow,
+                dir_fd=folder,
+            )
+            os.close(folder)
+            folder = step
+        return os.open(
+            name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=folder
+        )
+    finally:
+        os.close(folder)
+
+
 def read_source(source: Path) -> bytes:
     """The bytes of a local file to upload. Refused: a secret-looking, hidden or env-file name
     in any folder of the given path or of the real path it resolves to (so a harmless name
@@ -806,11 +829,7 @@ def read_source(source: Path) -> bytes:
             if refused:
                 raise SyncError(f"{source}: refused source name {segment!r}")
     try:
-        # O_NONBLOCK: opening a FIFO must not hang; it is then refused as not a regular file.
-        fd = os.open(
-            real,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-        )
+        fd = open_checked(real)
     except OSError:
         raise SyncError(
             f"{source}: not a regular file (symlinks are refused)"
@@ -844,9 +863,14 @@ def put_file(
     if media_type is None and if_version:
         # The history of exactly this path is metadata only; a prefix listing would page
         # through every document under path/ as well.
-        versions = client._call(
-            "GET", "/api/v1/store/history", {"space": space, "path": path}
-        )["versions"]
+        try:
+            versions = client._call(
+                "GET", "/api/v1/store/history", {"space": space, "path": path}
+            )["versions"]
+        except SyncError as exc:
+            if exc.status != 404:
+                raise
+            versions = []  # no history: the PUT itself answers (409 for a stale version)
         if versions and not versions[-1].get("deleted"):
             media_type = versions[-1].get("media_type")
     result = client.put(
