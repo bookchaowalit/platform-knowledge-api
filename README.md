@@ -82,10 +82,9 @@ uv run python scripts/store_sync.py put --path registries/artifact-hub.json --fi
 `get` prints the version it saved (the file is mode 0600); `put` needs that version as
 `--if-version` (0 creates only) and is refused with 409 if someone wrote since; an existing
 document keeps its media type unless `--media-type` is given. The source file must be a regular
-file (no symlink, no secret-looking name such as `.env` or `*.pem`). The token issuer
-`SOLO_WEB_PUBLIC_ORIGIN` is read from the environment only, so outside the MCP set it first,
-reading `client.env` as data rather than sourcing it:
-`export SOLO_WEB_PUBLIC_ORIGIN="$(sed -n 's/^SOLO_WEB_PUBLIC_ORIGIN=//p' ~/.config/empire-platform/client.env)"`.
+file whose path has no hidden, env-file or secret-looking name (`.config/`, `client.env`, `*.pem`).
+Outside the MCP the token issuer `SOLO_WEB_PUBLIC_ORIGIN` comes from the environment or, if unset,
+from `client.env` (read as data, mode 0600 required).
 
 `--prune` deletes store documents that are no longer in the source, before it writes, so a
 file that became a folder frees its name; deleted versions stay in the history.

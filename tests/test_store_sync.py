@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -910,9 +911,15 @@ def test_put_refuses_secret_or_symlinked_sources(
             client, SPACE, "notes.md", hidden / "settings.json", if_version=0
         )
     link = tmp_path / "harmless.md"
-    link.symlink_to(env)
-    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+    link.symlink_to(env)  # the real path is .env
+    with pytest.raises(store_sync.SyncError, match="refused source name"):
         store_sync.put_file(client, SPACE, "notes.md", link, if_version=0)
+    plain = tmp_path / "plain.md"
+    plain.write_bytes(b"ok")
+    other = tmp_path / "other.md"
+    other.symlink_to(plain)  # the file itself is a symlink
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client, SPACE, "notes.md", other, if_version=0)
     with pytest.raises(store_sync.SyncError, match="not a regular file"):
         store_sync.put_file(client, SPACE, "notes.md", tmp_path, if_version=0)
     assert client.list_all(SPACE) == {}
@@ -932,3 +939,38 @@ def test_put_keeps_the_media_type_of_an_existing_document(
         client, SPACE, "notes", out, if_version=2, media_type="text/plain"
     )
     assert client.list_all(SPACE)["notes"]["media_type"] == "text/plain"
+
+
+def test_put_accepts_a_symlinked_parent_folder_and_get_takes_long_names(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    client = client_for(api)
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "tmp").symlink_to(real)  # like macOS /tmp -> /private/tmp
+    source = tmp_path / "tmp" / "hub.json"
+    source.write_bytes(b"[]")
+    assert store_sync.put_file(client, SPACE, "hub.json", source, if_version=0) == 1
+    long_out = real / ("n" * 250)
+    assert store_sync.get_file(client, SPACE, "hub.json", long_out) == 1
+    assert long_out.read_bytes() == b"[]"
+
+
+def test_connect_takes_the_issuer_from_client_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import knowledge_mcp as mcp
+
+    config = tmp_path / "client.env"
+    config.write_text(
+        "EMPIRE_KNOWLEDGE_API=https://kb.example\n"
+        "SOLO_WEB_PUBLIC_ORIGIN='https://web.example'\n",
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    monkeypatch.setenv("EMPIRE_CLIENT_CONFIG", str(config))
+    monkeypatch.delenv("EMPIRE_KNOWLEDGE_API", raising=False)
+    monkeypatch.delenv("SOLO_WEB_PUBLIC_ORIGIN", raising=False)
+    monkeypatch.setattr(mcp, "mint", lambda **_: "token")
+    store_sync.connect()
+    assert os.environ["SOLO_WEB_PUBLIC_ORIGIN"] == "https://web.example"

@@ -762,9 +762,10 @@ def get_file(
     existing readable file at ``out`` never holds the content, not even briefly."""
     checked(path)
     content, meta = client.get_document(space, path, version=version)
-    out = Path(os.path.abspath(out))
+    # absolute(), not abspath(): ".." is left for the file system, which follows symlinks.
+    out = out.absolute()
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".part")
+    fd, temp = tempfile.mkstemp(dir=out.parent, prefix=".store-sync-", suffix=".part")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
@@ -776,26 +777,38 @@ def get_file(
     return int(meta["version"])
 
 
+ISSUER_KEY = "SOLO_WEB_PUBLIC_ORIGIN"
 LOCAL_ENV_RE = re.compile(r"^.*\.env(\..*)?$", re.IGNORECASE)
 
 
 def read_source(source: Path) -> bytes:
-    """The bytes of a local file to upload. Refused like ``push`` refuses files: a symlink
-    anywhere on the way, anything but a regular file, a secret-looking, hidden or env-file
-    name in any folder of the real path, or more than ``MAX_DOCUMENT_BYTES`` (read at most one byte past the cap)."""
-    given = Path(os.path.abspath(source))
-    if given.resolve() != given or not given.is_file():
+    """The bytes of a local file to upload. Refused: a secret-looking, hidden or env-file name
+    in any folder of the given path or of the real path it resolves to (so a harmless name
+    that links to a key is caught), a symlink as the file itself, anything but a regular file
+    (checked on the descriptor that is read), or more than ``MAX_DOCUMENT_BYTES`` (read at
+    most one byte past the cap). Symlinked parent folders such as macOS ``/tmp`` are fine."""
+    given = source.absolute()
+    for candidate in (given, given.resolve()):
+        for segment in candidate.parts[1:]:
+            if segment in {".", ".."}:
+                continue
+            refused = segment.startswith(".") or LOCAL_ENV_RE.match(segment)
+            try:
+                check_path(segment)
+            except StoreError:
+                refused = True
+            if refused:
+                raise SyncError(f"{source}: refused source name {segment!r}")
+    try:
+        fd = os.open(given, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise SyncError(
+            f"{source}: not a regular file (symlinks are refused)"
+        ) from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
         raise SyncError(f"{source}: not a regular file (symlinks are refused)")
-    for segment in given.parts[1:]:
-        try:
-            check_path(segment)
-        except StoreError:
-            raise SyncError(f"{source}: refused source name {segment!r}") from None
-        # A local source is any file the caller names, so refuse more than store paths do:
-        # hidden files and folders (~/.config, ~/.claude) and env files such as client.env.
-        if segment.startswith(".") or LOCAL_ENV_RE.match(segment):
-            raise SyncError(f"{source}: refused source name {segment!r}")
-    with given.open("rb") as handle:
+    with os.fdopen(fd, "rb") as handle:
         content = handle.read(MAX_DOCUMENT_BYTES + 1)
     if len(content) > MAX_DOCUMENT_BYTES:
         raise SyncError(f"{source}: larger than {MAX_DOCUMENT_BYTES} bytes")
@@ -831,6 +844,12 @@ def connect() -> StoreClient:
 
     try:
         url = mcp.api_url(mcp.URL_KEY)
+        if not (os.environ.get(ISSUER_KEY) or "").strip():
+            # The MCP gets the token issuer from its registration env; here it comes from
+            # client.env, read as data with the MCP's own parser (0600 required).
+            issuer = mcp.client_file(os.environ).get(ISSUER_KEY, "")
+            if issuer:
+                os.environ[ISSUER_KEY] = issuer
         mcp.mint()
     except mcp.ConfigError as exc:
         raise SyncError(str(exc)) from None
