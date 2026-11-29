@@ -765,7 +765,10 @@ def get_file(
     # absolute(), not abspath(): ".." is left for the file system, which follows symlinks.
     out = out.absolute()
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=out.parent, prefix=".store-sync-", suffix=".part")
+    # The temporary file goes in the real folder, so the rename cannot cross file systems.
+    fd, temp = tempfile.mkstemp(
+        dir=os.path.realpath(out.parent), prefix=".store-sync-", suffix=".part"
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
@@ -800,7 +803,11 @@ def read_source(source: Path) -> bytes:
             if refused:
                 raise SyncError(f"{source}: refused source name {segment!r}")
     try:
-        fd = os.open(given, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        # O_NONBLOCK: opening a FIFO must not hang; it is then refused as not a regular file.
+        fd = os.open(
+            given,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError:
         raise SyncError(
             f"{source}: not a regular file (symlinks are refused)"

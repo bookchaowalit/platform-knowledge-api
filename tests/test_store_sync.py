@@ -974,3 +974,10 @@ def test_connect_takes_the_issuer_from_client_env(
     monkeypatch.setattr(mcp, "mint", lambda **_: "token")
     store_sync.connect()
     assert os.environ["SOLO_WEB_PUBLIC_ORIGIN"] == "https://web.example"
+
+
+def test_put_refuses_a_fifo_without_hanging(api: KnowledgeApi, tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe.md"
+    os.mkfifo(fifo)
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
+        store_sync.put_file(client_for(api), SPACE, "pipe.md", fifo, if_version=0)
