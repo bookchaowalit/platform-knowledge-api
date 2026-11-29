@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -765,18 +766,22 @@ def get_file(
     # absolute(), not abspath(): ".." is left for the file system, which follows symlinks.
     out = out.absolute()
     out.parent.mkdir(parents=True, exist_ok=True)
-    # The temporary file goes in the real folder, so the rename cannot cross file systems.
-    fd, temp = tempfile.mkstemp(
-        dir=os.path.realpath(out.parent), prefix=".store-sync-", suffix=".part"
-    )
+    # One descriptor for the target folder: the temporary file is created and renamed in the
+    # same folder even if a link on the way changes in between.
+    folder = os.open(out.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    temp = f".store-sync-{secrets.token_hex(8)}.part"
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-        os.replace(temp, out)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temp)
-        raise
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+            os.replace(temp, out.name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=folder)
+            raise
+    finally:
+        os.close(folder)
     return int(meta["version"])
 
 
@@ -816,7 +821,11 @@ def read_source(source: Path) -> bytes:
     given = source.absolute()
     if given.is_symlink():
         raise SyncError(f"{source}: not a regular file (symlinks are refused)")
-    real = given.resolve()  # the file that is checked is the file that is opened
+    try:
+        # strict: "missing/../draft.md" must fail, not quietly upload draft.md.
+        real = given.resolve(strict=True)  # the checked file is the file that is opened
+    except OSError:
+        raise SyncError(f"{source}: not found") from None
     for candidate in (given, real):
         for segment in candidate.parts[1:]:
             if segment in {".", ".."}:
@@ -1015,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
             got = get_file(
                 client, args.space, args.path, args.out, version=args.version
             )
-            print(f"saved {args.path} version {got}")
+            print(f"saved version {got}")  # never the path: stdout may be logged
             return 0
         if args.command == "put":
             if not args.path or not args.file or args.if_version is None:
@@ -1028,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
                 if_version=args.if_version,
                 media_type=args.media_type,
             )
-            print(f"wrote {args.path} as version {new}")
+            print(f"written as version {new}")
             return 0
         if args.command == "commit":
             if not args.root or not args.manifest:

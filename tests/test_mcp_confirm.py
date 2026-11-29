@@ -242,17 +242,36 @@ def test_the_question_escapes_are_fixed_width_and_cover_rtl_and_selectors() -> N
     assert shown("บันทึก/ก.md") == '"บันทึก/ก.md"'  # Thai marks stay readable
 
 
-def test_one_time_confirmations_expire() -> None:
+def test_one_time_confirmations_expire_and_are_capped() -> None:
     from knowledge_mcp import OneTimeConfirmations
 
     now = [0.0]
-    guard = OneTimeConfirmations(ttl=10, clock=lambda: now[0])
-    assert guard.use("t") is True
-    assert guard.use("t") is False
+    guard = OneTimeConfirmations(ttl=10, clock=lambda: now[0], limit=2)
+    assert guard.use("t") == "ok"
+    assert guard.use("t") == "used"
+    assert guard.use("u") == "ok"
+    assert guard.use("v") == "busy"  # full: never evicts a token that is still valid
     now[0] = 11
-    assert (
-        guard.use("t") is True
-    )  # forgotten after the TTL; the SDK state expired by then
+    assert guard.use("v") == "ok"  # expired ones are dropped first
+
+
+def test_confirmations_work_with_request_state_keys_passed_in() -> None:
+    from mcp.server.request_state import RequestStateSecurity
+
+    from knowledge_mcp import RecordingCodec, StrictMCPServer
+
+    srv = StrictMCPServer(
+        "knowledge", request_state_security=RequestStateSecurity(keys=[b"k" * 32])
+    )
+    from mcp.server.request_state import RequestStateBoundary
+
+    boundaries = [
+        m
+        for m in srv._lowlevel_server.middleware
+        if isinstance(m, RequestStateBoundary)
+    ]
+    assert len(boundaries) == 1
+    assert isinstance(boundaries[0]._security.codec, RecordingCodec)
 
 
 def test_an_old_form_answer_cannot_stand_in_for_a_new_form() -> None:

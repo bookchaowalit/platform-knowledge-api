@@ -1020,3 +1020,17 @@ def test_open_checked_refuses_a_folder_swapped_for_a_symlink(tmp_path: Path) -> 
     real.symlink_to(secret)  # same name, now a link: the walk must not follow it
     with pytest.raises(OSError, match=r"(?i)symbolic links|not a directory"):
         store_sync.open_checked(real.absolute() / "a.md")
+
+
+def test_put_refuses_a_path_through_a_missing_folder(
+    api: KnowledgeApi, tmp_path: Path
+) -> None:
+    (tmp_path / "draft.md").write_bytes(b"d")
+    with pytest.raises(store_sync.SyncError, match="not found"):
+        store_sync.put_file(
+            client_for(api),
+            SPACE,
+            "d.md",
+            tmp_path / "missing" / ".." / "draft.md",
+            if_version=0,
+        )

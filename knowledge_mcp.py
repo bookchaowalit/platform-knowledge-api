@@ -40,7 +40,7 @@ from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Elicit, Resolve
-from mcp.server.request_state import AESGCMRequestStateCodec, RequestStateSecurity
+from mcp.server.request_state import RequestStateSecurity
 from mcp.types import CallToolResult, InputRequiredResult
 from mcp_types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -166,37 +166,48 @@ class OneTimeConfirmations:
     answer rides back in a client-echoed ``requestState``; the SDK seals every outgoing state with
     a fresh random nonce, so each form has its own sealed token. The first confirmed round with a
     token uses it up before the API is called; echoing that token again (for example after a 503)
-    is refused, and a new form brings a new token, so an old answer never stands in for it."""
+    is refused, and a new form brings a new token, so an old answer never stands in for it.
+
+    Wall-clock time like the SDK's own expiry check, kept past the state's TTL plus skew, and at
+    most ``limit`` tokens at once: when full, a new confirmation waits rather than evicting one."""
 
     def __init__(
-        self, ttl: float = 600.0, clock: Callable[[], float] = time.monotonic
+        self,
+        ttl: float = 600.0 + 120.0,
+        clock: Callable[[], float] = time.time,
+        limit: int = 4096,
     ) -> None:
-        self.ttl, self.clock = ttl, clock  # ttl >= the state's own TTL (600 s)
-        self._used: dict[str, float] = {}
+        self.ttl, self.clock, self.limit = ttl, clock, limit
+        self._used: dict[str, float] = {}  # insertion order = expiry order
 
-    def use(self, token: str) -> bool:
-        """True the first time ``token`` is seen within the TTL, False after that."""
+    def use(self, token: str) -> Literal["ok", "used", "busy"]:
         now = self.clock()
-        for key in [k for k, until in self._used.items() if until <= now]:
-            del self._used[key]
+        while self._used:
+            oldest, until = next(iter(self._used.items()))
+            if until > now:
+                break
+            del self._used[oldest]
         if token in self._used:
-            return False
+            return "used"
+        if len(self._used) >= self.limit:
+            return "busy"
         self._used[token] = now + self.ttl
-        return True
+        return "ok"
 
 
-class OneTimeStateCodec:
-    """The SDK's AES-GCM codec under a process-local key (what ``ephemeral()`` installs) that also
-    records which sealed token each round brought, for ``OneTimeConfirmations``."""
+class RecordingCodec:
+    """Wraps any request-state codec to record which sealed token each round brought."""
 
-    def __init__(self) -> None:
-        self._inner = AESGCMRequestStateCodec([os.urandom(32)])
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
 
     def seal(self, payload: bytes) -> str:
-        return self._inner.seal(payload)
+        return str(self._inner.seal(payload))
 
     def unseal(self, token: str) -> bytes:
-        payload = self._inner.unseal(token)  # raises on a forged or foreign token
+        payload = bytes(
+            self._inner.unseal(token)
+        )  # raises on a forged or foreign token
         sealed_state.set(hashlib.sha256(token.encode("utf-8")).hexdigest())
         return payload
 
@@ -311,9 +322,13 @@ class StrictMCPServer(MCPServer):
     """MCPServer that validates arguments against a strict model before any tool runs."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        kwargs.setdefault(
-            "request_state_security", RequestStateSecurity(codec=OneTimeStateCodec())
+        # Whatever request-state policy is used (the default process-local key, or keys passed
+        # in), its codec is wrapped so one-time confirmations know each round's sealed token.
+        security = (
+            kwargs.get("request_state_security") or RequestStateSecurity.ephemeral()
         )
+        security.codec = RecordingCodec(security.codec)
+        kwargs["request_state_security"] = security
         super().__init__(*args, **kwargs)
         self.argument_models: dict[str, type[Strict]] = {}
         self.confirm: set[str] = set()  # tools that ask the person first
@@ -477,9 +492,16 @@ class Toolbox:
                         # is called, so an echoed answer never acts twice.
                         if state.continuation:
                             token = sealed_state.get()
-                            if token is None or not self.server.confirmations.use(
-                                token
-                            ):
+                            used = (
+                                self.server.confirmations.use(token)
+                                if token
+                                else "used"
+                            )
+                            if used == "busy":
+                                raise ToolFailed(
+                                    "cancelled: too many confirmations, ask again"
+                                )
+                            if used != "ok":
                                 raise ToolFailed("cancelled: confirmation already used")
                         state.confirmed = True
                 return handler(model.model_validate(kwargs))
