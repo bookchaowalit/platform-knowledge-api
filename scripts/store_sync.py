@@ -788,10 +788,13 @@ def read_source(source: Path) -> bytes:
     """The bytes of a local file to upload. Refused: a secret-looking, hidden or env-file name
     in any folder of the given path or of the real path it resolves to (so a harmless name
     that links to a key is caught), a symlink as the file itself, anything but a regular file
-    (checked on the descriptor that is read), or more than ``MAX_DOCUMENT_BYTES`` (read at
+    (checked on the descriptor that is read, opened from the checked real path), or more than ``MAX_DOCUMENT_BYTES`` (read at
     most one byte past the cap). Symlinked parent folders such as macOS ``/tmp`` are fine."""
     given = source.absolute()
-    for candidate in (given, given.resolve()):
+    if given.is_symlink():
+        raise SyncError(f"{source}: not a regular file (symlinks are refused)")
+    real = given.resolve()  # the file that is checked is the file that is opened
+    for candidate in (given, real):
         for segment in candidate.parts[1:]:
             if segment in {".", ".."}:
                 continue
@@ -805,7 +808,7 @@ def read_source(source: Path) -> bytes:
     try:
         # O_NONBLOCK: opening a FIFO must not hang; it is then refused as not a regular file.
         fd = os.open(
-            given,
+            real,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
         )
     except OSError:
@@ -835,6 +838,8 @@ def put_file(
     new version. A conflict is refused by the store and nothing is written. Without
     ``media_type`` an existing document keeps the media type it has."""
     checked(path)
+    if media_type is not None and not media_type.strip():
+        raise SyncError("--media-type must not be empty")
     content = read_source(source)
     if media_type is None and if_version:
         current = client.list_all(space, prefix=path).get(path)
@@ -846,25 +851,35 @@ def put_file(
     return int(result["document"]["version"])
 
 
+def _mint(scope: str | None = None) -> str:
+    """A token for ``scope`` (the read scope by default). The issuer is filled from client.env
+    only when a JWT is minted, not when a ready EMPIRE_TOKEN / EMPIRE_WRITE_TOKEN stands in."""
+    import knowledge_mcp as mcp
+
+    scope = scope or mcp.SCOPE
+    ready = "EMPIRE_WRITE_TOKEN" if scope == mcp.WRITE_SCOPE else "EMPIRE_TOKEN"
+    if not os.environ.get(ready) and not (os.environ.get(ISSUER_KEY) or "").strip():
+        # The MCP gets the issuer from its registration env; here it comes from client.env,
+        # read as data with the MCP's own parser (0600 required).
+        issuer = mcp.client_file(os.environ).get(ISSUER_KEY, "")
+        if issuer:
+            os.environ[ISSUER_KEY] = issuer
+    return mcp.mint(scope=scope)
+
+
 def connect() -> StoreClient:
     import knowledge_mcp as mcp
 
     try:
         url = mcp.api_url(mcp.URL_KEY)
-        if not (os.environ.get(ISSUER_KEY) or "").strip():
-            # The MCP gets the token issuer from its registration env; here it comes from
-            # client.env, read as data with the MCP's own parser (0600 required).
-            issuer = mcp.client_file(os.environ).get(ISSUER_KEY, "")
-            if issuer:
-                os.environ[ISSUER_KEY] = issuer
-        mcp.mint()
+        _mint()  # fail at start-up, not on the first call
     except mcp.ConfigError as exc:
         raise SyncError(str(exc)) from None
     http = httpx.Client(base_url=url, timeout=60, follow_redirects=False)
     return StoreClient(
         http,
-        read_token=mcp.mint,
-        write_token=lambda: mcp.mint(scope=mcp.WRITE_SCOPE),
+        read_token=_mint,
+        write_token=lambda: _mint(mcp.WRITE_SCOPE),
     )
 
 

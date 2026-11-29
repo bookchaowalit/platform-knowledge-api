@@ -912,7 +912,7 @@ def test_put_refuses_secret_or_symlinked_sources(
         )
     link = tmp_path / "harmless.md"
     link.symlink_to(env)  # the real path is .env
-    with pytest.raises(store_sync.SyncError, match="refused source name"):
+    with pytest.raises(store_sync.SyncError, match="not a regular file"):
         store_sync.put_file(client, SPACE, "notes.md", link, if_version=0)
     plain = tmp_path / "plain.md"
     plain.write_bytes(b"ok")
@@ -972,8 +972,14 @@ def test_connect_takes_the_issuer_from_client_env(
     monkeypatch.delenv("EMPIRE_KNOWLEDGE_API", raising=False)
     monkeypatch.delenv("SOLO_WEB_PUBLIC_ORIGIN", raising=False)
     monkeypatch.setattr(mcp, "mint", lambda **_: "token")
-    store_sync.connect()
+    monkeypatch.delenv("EMPIRE_TOKEN", raising=False)
+    monkeypatch.setenv("EMPIRE_TOKEN", "ready")
+    store_sync.connect()  # a ready read token: client.env's issuer is not needed
+    assert "SOLO_WEB_PUBLIC_ORIGIN" not in os.environ
+    monkeypatch.delenv("EMPIRE_TOKEN")
+    client = store_sync.connect()
     assert os.environ["SOLO_WEB_PUBLIC_ORIGIN"] == "https://web.example"
+    assert client.write_token() == "token"
 
 
 def test_put_refuses_a_fifo_without_hanging(api: KnowledgeApi, tmp_path: Path) -> None:
@@ -981,3 +987,12 @@ def test_put_refuses_a_fifo_without_hanging(api: KnowledgeApi, tmp_path: Path) -
     os.mkfifo(fifo)
     with pytest.raises(store_sync.SyncError, match="not a regular file"):
         store_sync.put_file(client_for(api), SPACE, "pipe.md", fifo, if_version=0)
+
+
+def test_put_refuses_an_empty_media_type(api: KnowledgeApi, tmp_path: Path) -> None:
+    source = tmp_path / "a.md"
+    source.write_bytes(b"a")
+    with pytest.raises(store_sync.SyncError, match="must not be empty"):
+        store_sync.put_file(
+            client_for(api), SPACE, "a.md", source, if_version=0, media_type=" "
+        )
