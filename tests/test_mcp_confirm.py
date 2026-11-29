@@ -148,5 +148,7 @@ def test_a_path_cannot_close_its_quotes_or_hide_in_odd_spaces() -> None:
 
     assert shown('a.md" at version 9? "x') == '"a.md\\" at version 9? \\"x"'
     assert shown("a\\b") == '"a\\\\b"'
-    assert shown("a\u2028b\u00a0c d") == '"a\\u2028b\\u00a0c d"'  # line sep, nbsp; a space stays
+    assert (
+        shown("a\u2028b\u00a0c d") == '"a\\u2028b\\u00a0c d"'
+    )  # line sep, nbsp; a space stays
     assert shown("x" * 300) == '"' + "x" * 200 + '…"'
