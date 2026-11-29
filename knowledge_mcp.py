@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import json
 import os
 import re
 import time
@@ -42,6 +43,8 @@ from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import CallToolResult, InputRequiredResult
 from mcp_types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from document_store import StoreError, check_path
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -90,13 +93,26 @@ def confirm_mode(environ: Any = None) -> ConfirmMode:
 
 # Escaped in a question: controls, format (bidi), separators, private use and unassigned.
 HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs"})
+# Right-to-left letters would let a bidi renderer reorder the path's segments around "/".
+RTL_CLASSES = frozenset({"R", "AL"})
+
+
+def _is_variation_selector(code: int) -> bool:
+    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
 
 
 def _shown_char(c: str) -> str:
     if c in ('"', "\\"):
         return "\\" + c  # a quote cannot close the value early
-    if c != " " and unicodedata.category(c) in HIDDEN_CATEGORIES:
-        return f"\\u{ord(c):04x}"
+    code = ord(c)
+    if c != " " and (
+        unicodedata.category(c) in HIDDEN_CATEGORIES
+        or unicodedata.bidirectional(c) in RTL_CLASSES
+        or _is_variation_selector(code)
+    ):
+        # Fixed width: \\uXXXX in the BMP, \\UXXXXXXXX beyond it, so one escape never reads
+        # like a shorter one followed by a hex digit.
+        return f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
     return c
 
 
@@ -128,6 +144,38 @@ def is_continuation(context: Any) -> bool:
     )
 
 
+class OneTimeConfirmations:
+    """Each asked question can be answered once (platform-cellkit SPEC-003). In the 2026-07-28
+    era the answer rides back in a client-echoed ``requestState``; without this, echoing the same
+    answer again (for example after a 503) would run the action again without asking. A question
+    arms its key; the first confirmed continuation consumes it; anything after must ask again."""
+
+    def __init__(
+        self, ttl: float = 600.0, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self.ttl, self.clock = ttl, clock
+        self._armed: dict[str, float] = {}
+
+    @staticmethod
+    def key(tool: str, arguments: dict[str, Any]) -> str:
+        return (
+            tool + "\x00" + json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+        )
+
+    def arm(self, key: str) -> None:
+        self._prune()
+        self._armed[key] = self.clock() + self.ttl
+
+    def consume(self, key: str) -> bool:
+        self._prune()
+        return self._armed.pop(key, None) is not None
+
+    def _prune(self) -> None:
+        now = self.clock()
+        for key in [k for k, until in self._armed.items() if until <= now]:
+            del self._armed[key]
+
+
 @dataclass
 class CallState:
     """One tool call, shared by call_tool, the resolver and the tool body (a mutable object)."""
@@ -135,6 +183,7 @@ class CallState:
     arguments: dict[str, Any]
     continuation: bool = False
     confirmed: bool = False
+    tool: str = ""
 
 
 call_state: contextvars.ContextVar[CallState | None] = contextvars.ContextVar(
@@ -241,6 +290,7 @@ class StrictMCPServer(MCPServer):
         super().__init__(*args, **kwargs)
         self.argument_models: dict[str, type[Strict]] = {}
         self.confirm: set[str] = set()  # tools that ask the person first
+        self.confirmations = OneTimeConfirmations()
 
     async def list_tools(self) -> list[MCPTool]:
         tools = await super().list_tools()
@@ -268,7 +318,9 @@ class StrictMCPServer(MCPServer):
             raise ToolFailed(
                 "invalid_arguments"
             ) from None  # never names the argument or echoes its value
-        state = CallState(dict(arguments or {}), continuation=is_continuation(context))
+        state = CallState(
+            dict(arguments or {}), continuation=is_continuation(context), tool=name
+        )
         reset = call_state.set(state)
         try:
             return await super().call_tool(name, arguments, context)
@@ -396,6 +448,12 @@ class Toolbox:
                         raise ToolFailed("cancelled: not confirmed")
                     state = call_state.get()
                     if state is not None:
+                        # A yes that came back in requestState is used once, before the API
+                        # is called, so an echoed answer never acts twice.
+                        if state.continuation and not self.server.confirmations.consume(
+                            OneTimeConfirmations.key(name, state.arguments)
+                        ):
+                            raise ToolFailed("cancelled: confirmation already used")
                         state.confirmed = True
                 return handler(model.model_validate(kwargs))
 
@@ -421,7 +479,11 @@ class Toolbox:
                         inspect.Parameter.KEYWORD_ONLY,
                         annotation=Annotated[
                             ElicitationResult[Confirm],
-                            Resolve(confirmation_resolver(model, confirm)),
+                            Resolve(
+                                confirmation_resolver(
+                                    model, confirm, self.server.confirmations
+                                )
+                            ),
                         ],
                     )
                 )
@@ -437,7 +499,9 @@ class Toolbox:
 
 
 def confirmation_resolver(
-    model: type[Strict], question: Callable[[Any], str]
+    model: type[Strict],
+    question: Callable[[Any], str],
+    confirmations: OneTimeConfirmations,
 ) -> Callable[..., Any]:
     """The SDK resolver: ask with a form (both protocol eras), or decide without asking."""
 
@@ -448,13 +512,24 @@ def confirmation_resolver(
         mode = confirm_mode()
         if mode == "off":
             return Confirm(confirm=True)
+        args = model.model_validate(state.arguments)
+        target = getattr(args, "path", None)
+        if isinstance(target, str):
+            try:
+                check_path(
+                    target
+                )  # the store's own rule: never ask about a path it refuses
+            except StoreError:
+                raise ToolFailed("invalid_arguments") from None
         if not state.continuation and not can_ask(ctx):
             if mode == "require":
                 raise ToolFailed("cancelled: confirmation unavailable")
             return Confirm(
                 confirm=True
             )  # ask: a client without forms deletes as before
-        return Elicit(question(model.model_validate(state.arguments)), Confirm)
+        if not state.continuation:
+            confirmations.arm(OneTimeConfirmations.key(state.tool, state.arguments))
+        return Elicit(question(args), Confirm)
 
     return resolve_confirmation
 

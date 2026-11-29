@@ -152,3 +152,104 @@ def test_a_path_cannot_close_its_quotes_or_hide_in_odd_spaces() -> None:
         shown("a\u2028b\u00a0c d") == '"a\\u2028b\\u00a0c d"'
     )  # line sep, nbsp; a space stays
     assert shown("x" * 500) == '"' + "x" * 500 + '"'  # the full target, never cut
+
+
+def _modern_rounds(codes: list[int], rounds: int) -> tuple[list[str], list[str]]:
+    """Ask once in the 2026-07-28 era, then send the same confirmed answer ``rounds`` times."""
+    from mcp.types import InputRequiredResult
+
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        return httpx.Response(codes.pop(0) if codes else 200, json={"ok": True})
+
+    srv = build_server(
+        httpx.Client(
+            transport=httpx.MockTransport(handle), base_url="https://api.test"
+        ),
+        lambda: "r",
+        write_token=lambda: "w",
+        read_only=False,
+    ).server
+    replies: list[str] = []
+
+    async def go() -> None:
+        forms = answer("accept", {"confirm": True}, [])  # advertises form support
+        async with Client(srv, mode="2026-07-28", elicitation_callback=forms) as c:
+            first = await c.session.call_tool(
+                "knowledge.store.delete", ARGS, allow_input_required=True
+            )
+            assert isinstance(first, InputRequiredResult)
+            assert first.input_requests
+            key = next(iter(first.input_requests))
+            yes = {key: ElicitResult(action="accept", content={"confirm": True})}
+            for _ in range(rounds):
+                result = await c.session.call_tool(
+                    "knowledge.store.delete",
+                    ARGS,
+                    input_responses=yes,  # type: ignore[arg-type]
+                    request_state=first.request_state,
+                    allow_input_required=True,
+                )
+                replies.append(
+                    " ".join(getattr(p, "text", "") for p in result.content)  # type: ignore[union-attr]
+                )
+
+    anyio.run(go)
+    return replies, sent
+
+
+def test_a_confirmed_answer_cannot_be_replayed_after_a_failure() -> None:
+    replies, sent = _modern_rounds([503, 200], rounds=2)
+    assert sent == ["DELETE"]  # the echoed answer never reaches the API again
+    assert "503" in replies[0]
+    assert "cancelled: confirmation already used" in replies[1]
+
+
+def test_a_fresh_question_can_be_answered_again() -> None:
+    replies, sent = _modern_rounds([503], rounds=1)
+    assert sent == ["DELETE"]
+    replies, sent = _modern_rounds([200], rounds=1)  # asked again, answered once
+    assert sent == ["DELETE"]
+    assert "cancelled" not in replies[0]
+
+
+def test_a_path_the_store_refuses_is_rejected_before_asking() -> None:
+    for path in ("notes//a.md", ".env", "keys/id.pem"):
+        asked: list[str] = []
+        text, sent = run(
+            "knowledge.store.delete",
+            {"path": path, "if_version": 1},
+            answer("accept", {"confirm": True}, asked),
+        )
+        assert asked == []
+        assert sent == []
+        assert "invalid_arguments" in text
+
+
+def test_the_question_escapes_are_fixed_width_and_cover_rtl_and_selectors() -> None:
+    from knowledge_mcp import shown
+
+    # U+E0001 must not read like U+E000 followed by "1".
+    assert shown("a\U000e0001") == '"a\\U000e0001"'
+    assert shown("a1") == '"a\\ue0001"'
+    assert shown("a\U000e0001") != shown("a1")
+    assert shown("x️y") == '"x\\ufe0fy"'  # variation selector
+    assert (
+        shown("שלום/a.md") == '"\\u05e9\\u05dc\\u05d5\\u05dd/a.md"'
+    )  # RTL stays in order
+    assert shown("บันทึก/ก.md") == '"บันทึก/ก.md"'  # Thai marks stay readable
+
+
+def test_one_time_confirmations_expire() -> None:
+    from knowledge_mcp import OneTimeConfirmations
+
+    now = [0.0]
+    guard = OneTimeConfirmations(ttl=10, clock=lambda: now[0])
+    guard.arm("k")
+    assert guard.consume("k") is True
+    assert guard.consume("k") is False
+    guard.arm("k")
+    now[0] = 11
+    assert guard.consume("k") is False
