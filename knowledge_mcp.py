@@ -20,20 +20,25 @@ audience or which scope. Tools take no identity arguments, and unknown arguments
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime  # noqa: F401 - used by the tool models
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import CallToolResult, InputRequiredResult
 from mcp_types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -51,6 +56,90 @@ class ToolFailed(ToolError):
 
 class ConfigError(RuntimeError):
     pass
+
+
+# --- confirmation before a delete (platform-cellkit SPEC-003, vendored) ------------------------------
+# A delete asks the person first (form elicitation). EMPIRE_MCP_CONFIRM: ask (default: a client
+# without forms deletes as before), require (refuse such a client), off (never ask). The question
+# names the space, path and version; the API refuses any other version (409), and a delete adds a
+# tombstone version, so a replayed answer can never delete twice.
+
+
+class Confirm(BaseModel):
+    """The elicitation form: one box the person ticks. Strict: "true" or 1 is not a tick."""
+
+    model_config = ConfigDict(strict=True)
+
+    confirm: bool = Field(
+        description="Tick to go ahead. Leave it unticked, decline or cancel to stop."
+    )
+
+
+ConfirmMode = Literal["ask", "require", "off"]
+
+
+def confirm_mode(environ: Any = None) -> ConfirmMode:
+    environ = os.environ if environ is None else environ
+    value = (environ.get("EMPIRE_MCP_CONFIRM") or "").strip().lower()
+    if value in ("", "ask"):
+        return "ask"
+    if value == "off":
+        return "off"
+    return "require"  # "require" and every unknown value: fail closed
+
+
+# Escaped in a question: controls, format (bidi), separators, private use and unassigned.
+HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs"})
+
+
+def _shown_char(c: str) -> str:
+    if c in ('"', "\\"):
+        return "\\" + c  # a quote cannot close the value early
+    if c != " " and unicodedata.category(c) in HIDDEN_CATEGORIES:
+        return f"\\u{ord(c):04x}"
+    return c
+
+
+def shown(text: str) -> str:
+    """Quote a caller-chosen value for a question so it cannot fake another line, close its quotes
+    early or reorder what the person reads. Never cut: the value is the target (paths are capped
+    at 500 characters by the argument model)."""
+    return '"' + "".join(_shown_char(c) for c in text) + '"'
+
+
+def can_ask(context: Any) -> bool:
+    """True when the client declared form elicitation (an empty elicitation object means form)."""
+    if context is None:
+        return False
+    try:
+        capabilities = context.client_capabilities
+    except (AssertionError, AttributeError, LookupError, ValueError):
+        return False  # no request context (a direct call_tool, as in tests)
+    elicitation = getattr(capabilities, "elicitation", None)
+    if elicitation is None:
+        return False
+    return elicitation.form is not None or elicitation.url is None
+
+
+def is_continuation(context: Any) -> bool:
+    """A 2026-07-28 round answering an earlier question (requestState or a response present)."""
+    return getattr(context, "request_state", None) is not None or bool(
+        getattr(context, "input_responses", None)
+    )
+
+
+@dataclass
+class CallState:
+    """One tool call, shared by call_tool, the resolver and the tool body (a mutable object)."""
+
+    arguments: dict[str, Any]
+    continuation: bool = False
+    confirmed: bool = False
+
+
+call_state: contextvars.ContextVar[CallState | None] = contextvars.ContextVar(
+    "knowledge_call_state", default=None
+)
 
 
 # --- configuration (vendored from solo-cell-kit cellkit/mcp.py; do not import across repos) -----------
@@ -151,6 +240,7 @@ class StrictMCPServer(MCPServer):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.argument_models: dict[str, type[Strict]] = {}
+        self.confirm: set[str] = set()  # tools that ask the person first
 
     async def list_tools(self) -> list[MCPTool]:
         tools = await super().list_tools()
@@ -178,7 +268,23 @@ class StrictMCPServer(MCPServer):
             raise ToolFailed(
                 "invalid_arguments"
             ) from None  # never names the argument or echoes its value
-        return await super().call_tool(name, arguments, context)
+        state = CallState(dict(arguments or {}), continuation=is_continuation(context))
+        reset = call_state.set(state)
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolFailed:
+            raise
+        except Exception as exc:
+            if name not in self.confirm or state.confirmed:
+                raise  # after a yes the API may have acted: never report it as cancelled
+            # Before the yes nothing was sent. A refusal from the resolver (the SDK may wrap it)
+            # keeps its word; an invalid reply or a broken channel is a "no".
+            cause: BaseException | None = exc
+            while cause is not None and not isinstance(cause, ToolFailed):
+                cause = cause.__cause__ or cause.__context__
+            raise (cause or ToolFailed("cancelled: not confirmed")) from None
+        finally:
+            call_state.reset(reset)
 
 
 REASONS = {
@@ -262,7 +368,13 @@ class Toolbox:
         return response.json() if response.content else {"ok": True}
 
     def tool(
-        self, name: str, model: type[Strict], description: str, *, write: bool = False
+        self,
+        name: str,
+        model: type[Strict],
+        description: str,
+        *,
+        write: bool = False,
+        confirm: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[[Any], Any]], Callable[[Any], Any]]:
         def register(handler: Callable[[Any], Any]) -> Callable[[Any], Any]:
             banned = FORBIDDEN_ARGUMENTS & set(model.model_fields)
@@ -274,6 +386,17 @@ class Toolbox:
                 return handler
 
             def function(**kwargs: Any) -> Any:
+                if confirm is not None:
+                    outcome = kwargs.pop("confirmation", None)
+                    if not (
+                        isinstance(outcome, AcceptedElicitation)
+                        and isinstance(outcome.data, Confirm)
+                        and outcome.data.confirm is True
+                    ):
+                        raise ToolFailed("cancelled: not confirmed")
+                    state = call_state.get()
+                    if state is not None:
+                        state.confirmed = True
                 return handler(model.model_validate(kwargs))
 
             params = [
@@ -287,6 +410,22 @@ class Toolbox:
                 )
                 for field, info in model.model_fields.items()
             ]
+            if confirm is not None:
+                if "confirmation" in model.model_fields:
+                    raise ValueError(
+                        f"{name}: an argument named 'confirmation' clashes"
+                    )
+                params.append(
+                    inspect.Parameter(
+                        "confirmation",
+                        inspect.Parameter.KEYWORD_ONLY,
+                        annotation=Annotated[
+                            ElicitationResult[Confirm],
+                            Resolve(confirmation_resolver(model, confirm)),
+                        ],
+                    )
+                )
+                self.server.confirm.add(name)
             function.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]  # a plain function declares no __signature__; inspect (and so MCPServer.tool) reads it for the tool schema
             function.__annotations__ = {p.name: p.annotation for p in params}
             function.__name__ = name.replace(".", "_")
@@ -295,6 +434,29 @@ class Toolbox:
             return handler
 
         return register
+
+
+def confirmation_resolver(
+    model: type[Strict], question: Callable[[Any], str]
+) -> Callable[..., Any]:
+    """The SDK resolver: ask with a form (both protocol eras), or decide without asking."""
+
+    async def resolve_confirmation(ctx: Context) -> Any:
+        state = call_state.get()
+        if state is None:  # pragma: no cover - call_tool always sets it
+            raise ToolFailed("cancelled: not confirmed")
+        mode = confirm_mode()
+        if mode == "off":
+            return Confirm(confirm=True)
+        if not state.continuation and not can_ask(ctx):
+            if mode == "require":
+                raise ToolFailed("cancelled: confirmation unavailable")
+            return Confirm(
+                confirm=True
+            )  # ask: a client without forms deletes as before
+        return Elicit(question(model.model_validate(state.arguments)), Confirm)
+
+    return resolve_confirmation
 
 
 def query(
@@ -447,8 +609,13 @@ def build_server(
     @box.tool(
         "knowledge.store.delete",
         StoreDelete,
-        "Delete a stored document; its history is kept and it can be written again.",
+        "Delete a stored document; its history is kept and it can be written again. "
+        "Asks the person first when the client supports forms.",
         write=True,
+        confirm=lambda a: (
+            f"Delete {shown(a.space + '/' + a.path)} at version {a.if_version}? "
+            "Its history is kept and it can be written again."
+        ),
     )
     def store_delete(a: StoreDelete) -> Any:
         return box.call("DELETE", "/api/v1/store/document", params=query(a), write=True)

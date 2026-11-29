@@ -82,7 +82,10 @@ file that became a folder frees its name; deleted versions stay in the history.
 The MCP adds `knowledge.store.list`, `.get`, `.history`, `.put` and `.delete`. Writes are
 off unless the MCP registration sets `KNOWLEDGE_MCP_WRITE=1`; they then mint a separate
 `knowledge:write` token. An agent can only write private documents (publishing is an owner
-step) and must pass the `if_version` it read to delete. Tests run the store contract against an in-memory store and a
+step) and must pass the `if_version` it read to delete. `knowledge.store.delete` first asks the person
+(a form naming the space, path and version; platform-cellkit SPEC-003): `EMPIRE_MCP_CONFIRM=ask` (default; a client
+without forms deletes as before), `require` (refuse such a client) or `off`. A delete adds a tombstone version, so a
+replayed answer gets `409` and never deletes twice. Tests run the store contract against an in-memory store and a
 real Postgres (embedded `pgserver`, or `KNOWLEDGE_STORE_TEST_DATABASE_URL`).
 
 ## Boundary and authentication
