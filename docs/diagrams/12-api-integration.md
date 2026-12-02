@@ -6,6 +6,7 @@
 |---|---|---|---|---|
 | GET | `/health` | public | liveness | — |
 | GET | `/ready` | public | catalog + auth readiness, `store` reported | 503 not_ready |
+| GET | `/ready/store` | public | document store schema, runtime grants and read/write auth readiness | 503 not_ready |
 | GET | `/api/v1/knowledge` | `knowledge:read` | overview, search, filters, page | 400 invalid_limit/offset/field, 503 catalog_* |
 | GET | `/api/v1/knowledge/document?path=` | `knowledge:read` | one document metadata + neighbours | 400 invalid_path / missing_path, 404 |
 | GET | `/api/v1/store/documents?space=&prefix=&limit=&offset=&after=` | `knowledge:read` | list metadata | 404 unknown_space |
