@@ -502,7 +502,43 @@ class PostgresStore(_Spaces):
 
     def ping(self) -> None:
         with self.pool.connection() as conn:
-            conn.execute("SELECT 1")
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute("SET LOCAL statement_timeout = '2s'")
+            # Resolve the columns used by the read routes and verify SELECT without
+            # reading any document rows.
+            conn.execute(
+                f"SELECT space, {META_COLUMNS}, content FROM {self._documents} LIMIT 0"
+            )
+            conn.execute(
+                f"SELECT space, path, sha256, size, media_type, visibility, version,"
+                f" created_at, content, deleted FROM {self._versions} LIMIT 0"
+            )
+            # Check the write grants against the actual runtime role. The outbox
+            # grants SELECT only on id for ON CONFLICT.
+            writable = conn.execute(
+                """
+                WITH store AS (
+                    SELECT %s::regclass AS documents,
+                           %s::regclass AS versions,
+                           %s::regclass AS outbox
+                )
+                SELECT NOT pg_is_in_recovery()
+                    AND NOT current_setting('default_transaction_read_only')::boolean
+                    AND has_table_privilege(documents, 'INSERT')
+                    AND has_table_privilege(documents, 'UPDATE')
+                    AND has_table_privilege(documents, 'DELETE')
+                    AND has_table_privilege(versions, 'INSERT')
+                    AND has_column_privilege(outbox, 'id', 'SELECT')
+                    AND has_column_privilege(outbox, 'id', 'INSERT')
+                    AND has_column_privilege(outbox, 'topic', 'INSERT')
+                    AND has_column_privilege(outbox, 'message_key', 'INSERT')
+                    AND has_column_privilege(outbox, 'envelope', 'INSERT')
+                FROM store
+                """,
+                (self._documents, self._versions, f"{self.schema}.store_outbox"),
+            ).fetchone()
+            if writable != (True,):
+                raise PermissionError("document store is not writable")
 
     @property
     def _documents(self) -> str:

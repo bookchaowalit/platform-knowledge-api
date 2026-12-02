@@ -58,7 +58,11 @@ services). The catalog routes above are unchanged; the store has its own routes:
   `*.pem`, `*.key`. A document is at most 10 MiB, a request at most 16 MiB.
 - Storage is Postgres (`KNOWLEDGE_STORE_DATABASE_URL`, runtime role with data grants only;
   `KNOWLEDGE_STORE_SPACES`, default `knowledge-base`). Without a URL the routes answer 503
-  `store_unavailable` and `/ready` reports `store: disabled`; the store never gates readiness.
+  `store_unavailable` and probes report `store: disabled`. Monitor `GET /ready/store` for
+  document storage. It requires both scoped JWT policies and a PostgreSQL probe of the
+  document, version and outbox schema and runtime permissions. The probe uses a read-only
+  transaction and reads no document rows. `GET /ready` gates catalog deployment on the
+  catalog and read authorization and reports the same store state for diagnostics.
 - Events (SPEC-003): each write that adds a version also records a `knowledge.document.*` event in
   `store_outbox` (same transaction); `.github/workflows/relay-outbox.yml` publishes them hourly to
   Kafka `platform.events.v1`. Private events carry only an HMAC path key (`KNOWLEDGE_EVENT_KEY`).
