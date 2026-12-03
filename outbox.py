@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS {schema}.store_outbox (
 CREATE INDEX IF NOT EXISTS store_outbox_unsent ON {schema}.store_outbox (seq) WHERE sent_at IS NULL;
 """
 
+OUTBOX_INSERT_SQL = (
+    "INSERT INTO {schema}.store_outbox (id, topic, message_key, envelope)"
+    " VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (id) DO NOTHING"
+)
+
 _SCHEMA_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 
@@ -122,8 +127,7 @@ def enqueue(conn: Any, schema: str, message_key: str, envelope: dict[str, Any]) 
         (f"{schema}:outbox-key:{message_key}",),
     )
     conn.execute(
-        f"INSERT INTO {schema}.store_outbox (id, topic, message_key, envelope)"
-        " VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (id) DO NOTHING",
+        OUTBOX_INSERT_SQL.format(schema=schema),
         (
             envelope["id"],
             TOPIC,
