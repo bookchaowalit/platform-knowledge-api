@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from threading import RLock
 from typing import Any, Protocol
 
-from outbox import OUTBOX_SQL, document_event, enqueue
+from outbox import OUTBOX_INSERT_SQL, OUTBOX_SQL, document_event, enqueue
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_SEGMENT_BYTES = 255
@@ -453,6 +453,16 @@ CREATE TABLE IF NOT EXISTS {schema}.store_versions (
 """
 
 META_COLUMNS = "path, sha256, size, media_type, visibility, version, updated_at"
+DOCUMENT_UPSERT_SQL = (
+    "INSERT INTO {documents}"
+    " (space, path, version, sha256, size, media_type, visibility, content,"
+    " updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())"
+    " ON CONFLICT (space, path) DO UPDATE SET version = EXCLUDED.version,"
+    " sha256 = EXCLUDED.sha256, size = EXCLUDED.size,"
+    " media_type = EXCLUDED.media_type, visibility = EXCLUDED.visibility,"
+    " content = EXCLUDED.content, updated_at = EXCLUDED.updated_at"
+    f" RETURNING {META_COLUMNS}"
+)
 
 
 class PostgresStore(_Spaces):
@@ -539,6 +549,26 @@ class PostgresStore(_Spaces):
             ).fetchone()
             if writable != (True,):
                 raise PermissionError("document store is not writable")
+            # Plan the actual statements so a missing conflict index fails the probe.
+            # Plain EXPLAIN does not run either insert or advance the outbox sequence.
+            conn.execute(
+                "EXPLAIN (COSTS OFF) "
+                + DOCUMENT_UPSERT_SQL.format(documents=self._documents),
+                (
+                    "readiness",
+                    "probe.txt",
+                    1,
+                    digest(b""),
+                    0,
+                    "text/plain",
+                    "private",
+                    b"",
+                ),
+            )
+            conn.execute(
+                "EXPLAIN (COSTS OFF) " + OUTBOX_INSERT_SQL.format(schema=self.schema),
+                ("readiness", "readiness", "readiness", "{}"),
+            )
 
     @property
     def _documents(self) -> str:
@@ -679,14 +709,7 @@ class PostgresStore(_Spaces):
             ).fetchone()
             version = int(last[0] if last else 0) + 1
             row = conn.execute(
-                f"INSERT INTO {self._documents}"
-                " (space, path, version, sha256, size, media_type, visibility, content,"
-                " updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())"
-                " ON CONFLICT (space, path) DO UPDATE SET version = EXCLUDED.version,"
-                " sha256 = EXCLUDED.sha256, size = EXCLUDED.size,"
-                " media_type = EXCLUDED.media_type, visibility = EXCLUDED.visibility,"
-                " content = EXCLUDED.content, updated_at = EXCLUDED.updated_at"
-                f" RETURNING {META_COLUMNS}",
+                DOCUMENT_UPSERT_SQL.format(documents=self._documents),
                 (
                     space,
                     path,

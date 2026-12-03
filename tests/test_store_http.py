@@ -345,11 +345,62 @@ def test_store_readiness_checks_migrations_and_runtime_grants(
             apply_grants(owner, schema, role, None)
             assert api.handle("GET", "/ready/store").status == 200
             assert api.handle("GET", "/ready/store").status == 200
+
+            with owner.transaction(), monkeypatch.context() as slow_probe:
+                owner.execute(
+                    f"LOCK TABLE {schema}.store_documents IN ACCESS EXCLUSIVE MODE"
+                )
+                slow_probe.setattr(knowledge_server, "STORE_PROBE_WAIT", 0.05)
+                pending = api.handle("GET", "/ready/store")
+                assert (pending.status, pending.payload["store"]) == (503, "checking")
+                probe = api._probe
+                catalog_ready = api.handle("GET", "/ready")
+                assert (catalog_ready.status, catalog_ready.payload["store"]) == (
+                    200,
+                    "checking",
+                )
+                assert api._probe is probe
+                assert api.handle("GET", "/health").status == 200
+            assert probe is not None
+            probe.join(2)
+            assert not probe.is_alive()
+            assert api.handle("GET", "/ready/store").status == 200
+
+            missing_constraint_statuses = []
+            for table, constraint, definition in (
+                (
+                    "store_documents",
+                    "store_documents_pkey",
+                    "PRIMARY KEY (space, path)",
+                ),
+                ("store_outbox", "store_outbox_id_key", "UNIQUE (id)"),
+            ):
+                owner.execute(
+                    f"ALTER TABLE {schema}.{table} DROP CONSTRAINT {constraint}"
+                )
+                with pytest.raises(psycopg.errors.InvalidColumnReference):
+                    runtime.put(SPACE, "readiness-fixture.md", b"synthetic")
+                result = api.handle("GET", "/ready/store")
+                missing_constraint_statuses.append(
+                    (result.status, result.payload["store"])
+                )
+                owner.execute(
+                    f"ALTER TABLE {schema}.{table} ADD CONSTRAINT {constraint} {definition}"
+                )
+                assert api.handle("GET", "/ready/store").status == 200
+            assert missing_constraint_statuses == [
+                (503, "unavailable"),
+                (503, "unavailable"),
+            ]
+
             # Probe traffic never creates a document, a version, or an event.
             for table in ("store_documents", "store_versions", "store_outbox"):
                 assert owner.execute(
                     f"SELECT count(*) FROM {schema}.{table}"
                 ).fetchone() == (0,)
+            assert owner.execute(
+                f"SELECT is_called FROM {schema}.store_outbox_seq_seq"
+            ).fetchone() == (False,)
 
             owner.execute(f"REVOKE SELECT (id) ON {schema}.store_outbox FROM {role}")
             assert api.handle("GET", "/ready/store").status == 503

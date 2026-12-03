@@ -86,9 +86,10 @@ otherwise 503. No metadata rows appear in readiness responses.
 (`ready` or `not_ready`), `auth` (`ready` or `disabled`), and `store`
 (`available`, `disabled`, `checking`, or `unavailable`). It returns 200 when
 both read and write JWT policies are configured and the Postgres runtime can
-access the document and version schema and has the grants needed for writes
-and outbox inserts. All other states return 503. This probe works independently
-of catalog readiness. Both endpoints share one probe, wait at most one second
+access the document and version schema, has the grants needed for writes,
+and can plan the document upsert and outbox insert against their conflict
+indexes without executing them. All other states return 503. This probe works
+independently of catalog readiness. Both endpoints share one probe, wait at most one second
 for it per request, and reuse a completed result for five seconds. The probe
 returns no document data or database errors.
 
