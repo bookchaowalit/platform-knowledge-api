@@ -516,6 +516,7 @@ class PostgresStore(_Spaces):
             conn.execute("SET LOCAL statement_timeout = '2s'")
             # Resolve the columns used by the read routes and verify SELECT without
             # reading any document rows.
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- META_COLUMNS is a module constant and the table comes from the schema validated in __init__; no values
             conn.execute(
                 f"SELECT space, {META_COLUMNS}, content FROM {self._documents} LIMIT 0"
             )
@@ -551,6 +552,7 @@ class PostgresStore(_Spaces):
                 raise PermissionError("document store is not writable")
             # Plan the actual statements so a missing conflict index fails the probe.
             # Plain EXPLAIN does not run either insert or advance the outbox sequence.
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DOCUMENT_UPSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
             conn.execute(
                 "EXPLAIN (COSTS OFF) "
                 + DOCUMENT_UPSERT_SQL.format(documents=self._documents),
@@ -565,6 +567,7 @@ class PostgresStore(_Spaces):
                     b"",
                 ),
             )
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- OUTBOX_INSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
             conn.execute(
                 "EXPLAIN (COSTS OFF) " + OUTBOX_INSERT_SQL.format(schema=self.schema),
                 ("readiness", "readiness", "readiness", "{}"),
@@ -708,6 +711,7 @@ class PostgresStore(_Spaces):
                 (space, path),
             ).fetchone()
             version = int(last[0] if last else 0) + 1
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DOCUMENT_UPSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
             row = conn.execute(
                 DOCUMENT_UPSERT_SQL.format(documents=self._documents),
                 (

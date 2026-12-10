@@ -126,6 +126,7 @@ def enqueue(conn: Any, schema: str, message_key: str, envelope: dict[str, Any]) 
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
         (f"{schema}:outbox-key:{message_key}",),
     )
+    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- OUTBOX_INSERT_SQL is a module constant; schema is the store's validated identifier; every value is a bound %s parameter
     conn.execute(
         OUTBOX_INSERT_SQL.format(schema=schema),
         (
