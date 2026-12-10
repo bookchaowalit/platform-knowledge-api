@@ -1,6 +1,6 @@
 # Build from the repository root; copy only declared catalog metadata.
 FROM python:3.12-slim
-COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 # Dependencies come from uv.lock (--frozen), so every build installs the versions CI tested.
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 KNOWLEDGE_API_HOST=0.0.0.0 KNOWLEDGE_API_ENV=production KNOWLEDGE_API_CATALOG_PATH=/app/data/document-catalog.json \
