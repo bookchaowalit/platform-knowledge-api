@@ -449,3 +449,114 @@ def test_a_blank_if_version_is_refused_not_ignored(catalog: Path) -> None:
         api.handle("GET", f"/api/v1/store/documents?space={SPACE}&prefix=").status
         == 200
     )
+
+
+def configure_keys(
+    monkeypatch: pytest.MonkeyPatch, solo: Keys, readers: list[Keys], writers: str
+) -> None:
+    monkeypatch.setenv("KNOWLEDGE_API_AUTH_ISSUER", "https://solo.example")
+    monkeypatch.setenv("KNOWLEDGE_API_AUTH_SUBJECTS", "fixture-owner")
+    monkeypatch.setenv("KNOWLEDGE_API_AUTH_PUBLIC_KEY", solo.public)
+    monkeypatch.setenv(
+        "KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY", "".join(k.public for k in readers)
+    )
+    monkeypatch.setenv("KNOWLEDGE_API_AUTH_WRITE_KEYS", writers)
+
+
+def test_a_reader_key_cannot_sign_a_write(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Hub reader's key is trusted for reads; a write token it signs must not pass.
+    solo, hub, mcp = Keys(), Keys(), Keys()
+    configure_keys(monkeypatch, solo, [hub, mcp], f"spaces=*\n{mcp.public}")
+    api = KnowledgeApi(
+        catalog, environment="production", store=MemoryStore(spaces=(SPACE,))
+    )
+    payload = body({"content": "x"})
+    for reader in (solo, hub):
+        assert (
+            api.handle(
+                "PUT", DOC, headers=reader.headers("knowledge:write"), body=payload
+            ).status
+            == 401
+        )
+        assert (
+            api.handle("DELETE", DOC, headers=reader.headers("knowledge:write")).status
+            == 401
+        )
+        assert (
+            api.preauthorize("PUT", DOC, reader.headers("knowledge:write")) is not None
+        )
+        assert (
+            api.handle(
+                "GET",
+                f"/api/v1/store/documents?space={SPACE}",
+                headers=reader.headers("knowledge:read"),
+            ).status
+            == 200
+        )
+    write = mcp.headers("knowledge:write")
+    assert api.preauthorize("PUT", DOC, write) is None
+    assert api.handle("PUT", DOC, headers=write, body=payload).status == 201
+
+
+def test_a_writer_key_writes_only_its_spaces(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    solo, mirror = Keys(), Keys()
+    configure_keys(
+        monkeypatch, solo, [mirror], f"spaces=architecture-docs\n{mirror.public}"
+    )
+    api = KnowledgeApi(
+        catalog,
+        environment="production",
+        store=MemoryStore(spaces=(SPACE, "architecture-docs")),
+    )
+    payload = body({"content": "x"})
+    other = mirror.headers("knowledge:write")
+    refused = api.handle("PUT", DOC, headers=other, body=payload)
+    assert (refused.status, refused.payload["error"]["code"]) == (403, "forbidden")
+    assert api.handle("DELETE", DOC, headers=other).status == 403
+    early = api.preauthorize("PUT", DOC, other)
+    assert early is not None
+    assert early.status == 403
+    own = "/api/v1/store/document?space=architecture-docs&path=a.md"
+    assert api.handle("PUT", own, headers=other, body=payload).status == 201
+
+
+@pytest.mark.parametrize(
+    "writers",
+    [
+        "",
+        "-----BEGIN PUBLIC KEY-----\nnot a key\n-----END PUBLIC KEY-----",
+        "spaces=*\n-----BEGIN PUBLIC KEY-----\nnot a key\n-----END PUBLIC KEY-----",
+        "spaces=\n{key}",
+        "spaces=*,knowledge-base\n{key}",
+        "{key}",
+        "spaces=*\n{key}\ntrailing",
+    ],
+)
+def test_missing_or_invalid_writer_keys_fail_closed(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch, writers: str
+) -> None:
+    solo = Keys()
+    configure_keys(monkeypatch, solo, [], writers.format(key=solo.public))
+    api = KnowledgeApi(
+        catalog, environment="production", store=MemoryStore(spaces=(SPACE,))
+    )
+    response = api.handle(
+        "PUT", DOC, headers=solo.headers("knowledge:write"), body=body({"content": "x"})
+    )
+    assert (response.status, response.payload["error"]["code"]) == (
+        503,
+        "writes_disabled",
+    )
+    # Reads keep working.
+    assert (
+        api.handle(
+            "GET",
+            f"/api/v1/store/documents?space={SPACE}",
+            headers=solo.headers("knowledge:read"),
+        ).status
+        == 200
+    )
