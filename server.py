@@ -614,7 +614,12 @@ class KnowledgeApi:
         return Response(status, payload)
 
     def _store_readiness(self) -> Response:
-        auth_ready = self.auth_policy.ready and self.write_policy.ready
+        grants = self.write_grants
+        auth_ready = (
+            self.auth_policy.ready
+            and bool(grants)
+            and all(grant.policy.ready for grant in grants or ())
+        )
         store = self._store_status()
         ready = auth_ready and store == "available"
         return Response(
