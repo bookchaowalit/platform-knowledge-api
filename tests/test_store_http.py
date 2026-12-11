@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -13,12 +14,16 @@ from threading import Thread
 from typing import Any
 
 import jwt
+import psycopg
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from psycopg.conninfo import make_conninfo
 from service_auth import AuthPolicy
 
-from document_store import MemoryStore
+import gateway
+import server as knowledge_server
+from document_store import MemoryStore, PostgresStore
 from server import (
     CATALOG_SCHEMA_VERSION,
     MAX_REQUEST_BYTES,
@@ -176,6 +181,8 @@ def test_without_a_database_the_store_is_a_503(
     ready = api.handle("GET", "/ready")
     assert ready.payload["source"] == "available"
     assert ready.payload["store"] == "disabled"
+    store_ready = api.handle("GET", "/ready/store")
+    assert (store_ready.status, store_ready.payload["store"]) == (503, "disabled")
     configured = dev_api(catalog).handle("GET", "/ready")
     assert configured.payload["store"] == "available"
 
@@ -244,6 +251,185 @@ def test_writes_need_the_write_scope_and_reads_the_read_scope(catalog: Path) -> 
     assert api.handle("GET", "/api/v1/knowledge", headers=write).status == 403
 
 
+def test_store_readiness_is_public_under_gateway_enforcement(tmp_path: Path) -> None:
+    keys = Keys()
+
+    class Handler(KnowledgeRequestHandler):
+        gateway = gateway.GatewayCheck("knowledge", "enforce", bytes(32))
+        api = KnowledgeApi(
+            tmp_path / "absent.json",
+            environment="production",
+            auth_policy=keys.policy("knowledge:read"),
+            write_policy=keys.policy("knowledge:write"),
+            store=MemoryStore(spaces=(SPACE,)),
+        )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("GET", "/ready/store")
+            response = conn.getresponse()
+            assert response.status == 200
+            assert response.getheader("Cache-Control") == "no-store"
+            assert json.loads(response.read()) == {
+                "status": "ready",
+                "auth": "ready",
+                "store": "available",
+            }
+            conn.request("GET", "/ready")
+            response = conn.getresponse()
+            assert response.status == 503
+            response.read()
+        finally:
+            conn.close()
+            server.shutdown()
+            thread.join(2)
+
+
+def test_store_readiness_requires_both_jwt_policies(catalog: Path) -> None:
+    api = KnowledgeApi(
+        catalog,
+        environment="production",
+        auth_policy=Keys().policy("knowledge:read"),
+        write_policy=AuthPolicy("", "", "", frozenset(), "knowledge:write"),
+        store=MemoryStore(spaces=(SPACE,)),
+    )
+
+    assert api.handle("GET", "/ready").status == 200
+    result = api.handle("GET", "/ready/store")
+    assert (result.status, result.payload["auth"]) == (503, "disabled")
+
+
+def test_store_readiness_checks_migrations_and_runtime_grants(
+    database_url: str, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from store_migrate import apply_grants
+
+    monkeypatch.setattr(knowledge_server, "STORE_PROBE_TTL", 0)
+    keys = Keys()
+    suffix = uuid.uuid4().hex[:12]
+    schema, role = f"t_{suffix}", f"runtime_{suffix}"
+    with psycopg.connect(database_url, autocommit=True) as owner:
+        owner.execute(f"CREATE ROLE {role}")
+        runtime = PostgresStore(
+            make_conninfo(database_url, options=f"-c role={role}"),
+            spaces=(SPACE,),
+            schema=schema,
+        )
+        migrator = PostgresStore(database_url, spaces=(SPACE,), schema=schema)
+        try:
+            owner.execute(f"GRANT {role} TO CURRENT_USER")
+            api = KnowledgeApi(
+                catalog,
+                environment="production",
+                auth_policy=keys.policy("knowledge:read"),
+                write_policy=keys.policy("knowledge:write"),
+                store=runtime,
+            )
+            unhealthy = api.handle("GET", "/ready/store")
+            assert (unhealthy.status, unhealthy.payload["store"]) == (
+                503,
+                "unavailable",
+            )
+            catalog_ready = api.handle("GET", "/ready")
+            assert (catalog_ready.status, catalog_ready.payload["store"]) == (
+                200,
+                "unavailable",
+            )
+            assert api.handle("GET", "/health").status == 200
+
+            migrator.migrate()
+            apply_grants(owner, schema, role, None)
+            assert api.handle("GET", "/ready/store").status == 200
+            assert api.handle("GET", "/ready/store").status == 200
+
+            with owner.transaction(), monkeypatch.context() as slow_probe:
+                owner.execute(
+                    f"LOCK TABLE {schema}.store_documents IN ACCESS EXCLUSIVE MODE"
+                )
+                slow_probe.setattr(knowledge_server, "STORE_PROBE_WAIT", 0.05)
+                pending = api.handle("GET", "/ready/store")
+                assert (pending.status, pending.payload["store"]) == (503, "checking")
+                probe = api._probe
+                catalog_ready = api.handle("GET", "/ready")
+                assert (catalog_ready.status, catalog_ready.payload["store"]) == (
+                    200,
+                    "checking",
+                )
+                assert api._probe is probe
+                assert api.handle("GET", "/health").status == 200
+            assert probe is not None
+            probe.join(2)
+            assert not probe.is_alive()
+            assert api.handle("GET", "/ready/store").status == 200
+
+            missing_constraint_statuses = []
+            for table, constraint, definition in (
+                (
+                    "store_documents",
+                    "store_documents_pkey",
+                    "PRIMARY KEY (space, path)",
+                ),
+                ("store_outbox", "store_outbox_id_key", "UNIQUE (id)"),
+            ):
+                owner.execute(
+                    f"ALTER TABLE {schema}.{table} DROP CONSTRAINT {constraint}"
+                )
+                with pytest.raises(psycopg.errors.InvalidColumnReference):
+                    runtime.put(SPACE, "readiness-fixture.md", b"synthetic")
+                result = api.handle("GET", "/ready/store")
+                missing_constraint_statuses.append(
+                    (result.status, result.payload["store"])
+                )
+                owner.execute(
+                    f"ALTER TABLE {schema}.{table} ADD CONSTRAINT {constraint} {definition}"
+                )
+                assert api.handle("GET", "/ready/store").status == 200
+            assert missing_constraint_statuses == [
+                (503, "unavailable"),
+                (503, "unavailable"),
+            ]
+
+            # Probe traffic never creates a document, a version, or an event.
+            for table in ("store_documents", "store_versions", "store_outbox"):
+                assert owner.execute(
+                    f"SELECT count(*) FROM {schema}.{table}"
+                ).fetchone() == (0,)
+            assert owner.execute(
+                f"SELECT is_called FROM {schema}.store_outbox_seq_seq"
+            ).fetchone() == (False,)
+
+            owner.execute(f"REVOKE SELECT (id) ON {schema}.store_outbox FROM {role}")
+            assert api.handle("GET", "/ready/store").status == 503
+            apply_grants(owner, schema, role, None)
+            assert api.handle("GET", "/ready/store").status == 200
+
+            read_only = PostgresStore(
+                make_conninfo(
+                    database_url,
+                    options=f"-c role={role} -c default_transaction_read_only=on",
+                ),
+                spaces=(SPACE,),
+                schema=schema,
+            )
+            try:
+                with pytest.raises(PermissionError, match="not writable"):
+                    read_only.ping()
+            finally:
+                read_only.close()
+
+            owner.execute(f"ALTER TABLE {schema}.store_versions DROP COLUMN content")
+            assert api.handle("GET", "/ready/store").status == 503
+        finally:
+            runtime.close()
+            migrator.drop_schema()
+            migrator.close()
+            owner.execute(f"DROP ROLE {role}")
+
+
 @pytest.fixture
 def http_server(catalog: Path) -> Iterator[tuple[str, int]]:
     class Handler(KnowledgeRequestHandler):
@@ -308,10 +494,13 @@ def test_http_transport_reads_the_request_body_within_limits(
         connection.close()
 
 
-def test_readiness_never_waits_on_a_slow_store(catalog: Path) -> None:
+def test_readiness_never_waits_on_a_slow_store(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import threading
 
     release = threading.Event()
+    monkeypatch.setattr(knowledge_server, "STORE_PROBE_WAIT", 0.05)
 
     class Slow(MemoryStore):
         def ping(self) -> None:
@@ -322,12 +511,62 @@ def test_readiness_never_waits_on_a_slow_store(catalog: Path) -> None:
     first = api.handle("GET", "/ready")
     assert time.monotonic() - started < 2
     assert first.payload["store"] == "checking"
-    # A second /ready does not start a second probe while one is still running.
-    assert api.handle("GET", "/ready").payload["store"] == "checking"
+    probe = api._probe
+    pending = api.handle("GET", "/ready/store")
+    assert (pending.status, pending.payload["store"]) == (503, "checking")
+    assert api._probe is probe
     release.set()
     assert api._probe is not None
     api._probe.join(2)
     assert api.handle("GET", "/ready").payload["store"] == "available"
+
+
+def test_store_readiness_does_not_serve_expired_success(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event
+
+    now = 1.0
+    monkeypatch.setattr(knowledge_server, "monotonic", lambda: now)
+    monkeypatch.setattr(knowledge_server, "STORE_PROBE_WAIT", 0.05)
+    release = Event()
+    calls = 0
+
+    class StoreLosesAccess(MemoryStore):
+        def ping(self) -> None:
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                release.wait(2)
+                raise PermissionError("private failure detail")
+
+    keys = Keys()
+    api = KnowledgeApi(
+        catalog,
+        environment="production",
+        auth_policy=keys.policy("knowledge:read"),
+        write_policy=keys.policy("knowledge:write"),
+        store=StoreLosesAccess(spaces=(SPACE,)),
+    )
+    try:
+        assert api.handle("GET", "/ready/store").status == 200
+        assert api.handle("GET", "/ready/store").status == 200
+        assert api.handle("GET", "/ready").payload["store"] == "available"
+        assert calls == 1
+        now += knowledge_server.STORE_PROBE_TTL
+        pending = api.handle("GET", "/ready/store")
+        assert (pending.status, pending.payload["store"]) == (503, "checking")
+        assert calls == 2
+    finally:
+        release.set()
+        if api._probe is not None:
+            api._probe.join(2)
+
+    failed = api.handle("GET", "/ready/store")
+    assert (failed.status, failed.payload) == (
+        503,
+        {"status": "not_ready", "auth": "ready", "store": "unavailable"},
+    )
 
 
 def test_an_unauthorized_write_is_refused_before_the_body_is_read(

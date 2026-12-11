@@ -31,6 +31,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import RLock, Thread
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -56,9 +57,11 @@ MAX_QUERY_LENGTH = 120
 MAX_PATH_LENGTH = 500
 # Store writes (SPEC-002): a 10 MiB document is about 13.4 MiB as base64 JSON.
 STORE_DOCUMENT = "/api/v1/store/document"
+STORE_READINESS = "/ready/store"
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
-# /ready waits this long at most for the store probe (Docker HEALTHCHECK times out at 3 s).
+# Probe requests share one bounded wait and reuse a recent result.
 STORE_PROBE_WAIT = 1.0
+STORE_PROBE_TTL = 5.0
 WRITE_FIELDS = frozenset(
     {"content", "content_base64", "media_type", "visibility", "if_version"}
 )
@@ -516,6 +519,7 @@ class KnowledgeApi:
         self._probe_lock = RLock()
         self._probe: Thread | None = None
         self._store_state = "checking"
+        self._store_fresh_until = 0.0
         self.token = (
             token
             if token is not None
@@ -609,18 +613,34 @@ class KnowledgeApi:
         payload["store"] = self._store_status()
         return Response(status, payload)
 
-    def _store_status(self) -> str:
-        """The store's last probe result; /ready never waits on a cold database.
+    def _store_readiness(self) -> Response:
+        auth_ready = self.auth_policy.ready and self.write_policy.ready
+        store = self._store_status()
+        ready = auth_ready and store == "available"
+        return Response(
+            200 if ready else 503,
+            {
+                "status": "ready" if ready else "not_ready",
+                "auth": "ready" if auth_ready else "disabled",
+                "store": store,
+            },
+        )
 
-        One background probe runs at a time and /ready waits at most STORE_PROBE_WAIT
-        seconds for it, so a Neon resume (6-9 s) or pool wait cannot hold up the
-        health check. Until a probe finishes the status is "checking"."""
+    def _store_status(self) -> str:
+        """Use the recent store result or share a single probe.
+
+        Once the result expires, a cold database or busy pool reports "checking"
+        until the new probe completes. HTTP waits at most STORE_PROBE_WAIT seconds.
+        """
         if self.store is None:
             return "disabled"
         store = self.store
         with self._probe_lock:
+            if monotonic() < self._store_fresh_until:
+                return self._store_state
             probe = self._probe
             if probe is None or not probe.is_alive():
+                self._store_state = "checking"
 
                 def run() -> None:
                     try:
@@ -628,13 +648,16 @@ class KnowledgeApi:
                         result = "available"
                     except Exception:  # noqa: BLE001 - any failure is "unavailable"; the error text stays private
                         result = "unavailable"
-                    self._store_state = result
+                    with self._probe_lock:
+                        self._store_state = result
+                        self._store_fresh_until = monotonic() + STORE_PROBE_TTL
 
                 probe = Thread(target=run, daemon=True)
                 self._probe = probe
                 probe.start()
         probe.join(STORE_PROBE_WAIT)
-        return self._store_state
+        with self._probe_lock:
+            return self._store_state
 
     @staticmethod
     def _public_document(
@@ -1045,6 +1068,8 @@ class KnowledgeApi:
                 return Response(204, {})
             if method == "GET" and path == "/ready":
                 return self._ready()
+            if method == "GET" and path == STORE_READINESS:
+                return self._store_readiness()
             if method == "GET" and path == "/health":
                 return Response(
                     200,
@@ -1149,7 +1174,7 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
             self.path,
             self.headers,
             lambda: body or b"",
-            extra_open=("/ready",),
+            extra_open=("/ready", STORE_READINESS),
         )
         if gateway_http.refused(self.gateway, self.path, result):
             self._write(Response(403, {"error": "gateway_required"}), origin=origin)

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from threading import RLock
 from typing import Any, Protocol
 
-from outbox import OUTBOX_SQL, document_event, enqueue
+from outbox import OUTBOX_INSERT_SQL, OUTBOX_SQL, document_event, enqueue
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_SEGMENT_BYTES = 255
@@ -453,6 +453,16 @@ CREATE TABLE IF NOT EXISTS {schema}.store_versions (
 """
 
 META_COLUMNS = "path, sha256, size, media_type, visibility, version, updated_at"
+DOCUMENT_UPSERT_SQL = (
+    "INSERT INTO {documents}"
+    " (space, path, version, sha256, size, media_type, visibility, content,"
+    " updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())"
+    " ON CONFLICT (space, path) DO UPDATE SET version = EXCLUDED.version,"
+    " sha256 = EXCLUDED.sha256, size = EXCLUDED.size,"
+    " media_type = EXCLUDED.media_type, visibility = EXCLUDED.visibility,"
+    " content = EXCLUDED.content, updated_at = EXCLUDED.updated_at"
+    f" RETURNING {META_COLUMNS}"
+)
 
 
 class PostgresStore(_Spaces):
@@ -502,7 +512,66 @@ class PostgresStore(_Spaces):
 
     def ping(self) -> None:
         with self.pool.connection() as conn:
-            conn.execute("SELECT 1")
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute("SET LOCAL statement_timeout = '2s'")
+            # Resolve the columns used by the read routes and verify SELECT without
+            # reading any document rows.
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- META_COLUMNS is a module constant and the table comes from the schema validated in __init__; no values
+            conn.execute(
+                f"SELECT space, {META_COLUMNS}, content FROM {self._documents} LIMIT 0"
+            )
+            conn.execute(
+                f"SELECT space, path, sha256, size, media_type, visibility, version,"
+                f" created_at, content, deleted FROM {self._versions} LIMIT 0"
+            )
+            # Check the write grants against the actual runtime role. The outbox
+            # grants SELECT only on id for ON CONFLICT.
+            writable = conn.execute(
+                """
+                WITH store AS (
+                    SELECT %s::regclass AS documents,
+                           %s::regclass AS versions,
+                           %s::regclass AS outbox
+                )
+                SELECT NOT pg_is_in_recovery()
+                    AND NOT current_setting('default_transaction_read_only')::boolean
+                    AND has_table_privilege(documents, 'INSERT')
+                    AND has_table_privilege(documents, 'UPDATE')
+                    AND has_table_privilege(documents, 'DELETE')
+                    AND has_table_privilege(versions, 'INSERT')
+                    AND has_column_privilege(outbox, 'id', 'SELECT')
+                    AND has_column_privilege(outbox, 'id', 'INSERT')
+                    AND has_column_privilege(outbox, 'topic', 'INSERT')
+                    AND has_column_privilege(outbox, 'message_key', 'INSERT')
+                    AND has_column_privilege(outbox, 'envelope', 'INSERT')
+                FROM store
+                """,
+                (self._documents, self._versions, f"{self.schema}.store_outbox"),
+            ).fetchone()
+            if writable != (True,):
+                raise PermissionError("document store is not writable")
+            # Plan the actual statements so a missing conflict index fails the probe.
+            # Plain EXPLAIN does not run either insert or advance the outbox sequence.
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DOCUMENT_UPSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
+            conn.execute(
+                "EXPLAIN (COSTS OFF) "
+                + DOCUMENT_UPSERT_SQL.format(documents=self._documents),
+                (
+                    "readiness",
+                    "probe.txt",
+                    1,
+                    digest(b""),
+                    0,
+                    "text/plain",
+                    "private",
+                    b"",
+                ),
+            )
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- OUTBOX_INSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
+            conn.execute(
+                "EXPLAIN (COSTS OFF) " + OUTBOX_INSERT_SQL.format(schema=self.schema),
+                ("readiness", "readiness", "readiness", "{}"),
+            )
 
     @property
     def _documents(self) -> str:
@@ -642,15 +711,9 @@ class PostgresStore(_Spaces):
                 (space, path),
             ).fetchone()
             version = int(last[0] if last else 0) + 1
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DOCUMENT_UPSERT_SQL is a module constant on the validated schema; every value is a bound %s parameter
             row = conn.execute(
-                f"INSERT INTO {self._documents}"
-                " (space, path, version, sha256, size, media_type, visibility, content,"
-                " updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())"
-                " ON CONFLICT (space, path) DO UPDATE SET version = EXCLUDED.version,"
-                " sha256 = EXCLUDED.sha256, size = EXCLUDED.size,"
-                " media_type = EXCLUDED.media_type, visibility = EXCLUDED.visibility,"
-                " content = EXCLUDED.content, updated_at = EXCLUDED.updated_at"
-                f" RETURNING {META_COLUMNS}",
+                DOCUMENT_UPSERT_SQL.format(documents=self._documents),
                 (
                     space,
                     path,
