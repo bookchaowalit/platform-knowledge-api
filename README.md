@@ -185,6 +185,15 @@ Optional `KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY` adds one more trusted PEM RSA key
 Tokens signed by it pass exactly the same issuer, audience, subject, tenant,
 scope and time checks. An invalid extra key fails closed (`/ready` 503).
 
+These read keys never sign writes. `KNOWLEDGE_API_AUTH_WRITE_KEYS` lists the writer keys,
+each as a `spaces=` line (comma-separated store spaces, or `*` for every configured space)
+followed by that writer's PEM public key, for example `spaces=*` + the MCP key and
+`spaces=architecture-docs` + the architecture-docs mirror key. A `knowledge:write` token
+passes only when one of these keys signed it and the request's `space` is one it may write
+(else `403 forbidden`). Unset, or any malformed block, turns every write off with
+`503 writes_disabled` (reads are unaffected); only a local development fixture without JWT
+configuration still writes with its static token.
+
 Reads require an RS256 JWT: `iss` matches that origin, `aud=knowledge-api`,
 `sub` is allowed, `tenant_id=owner`, `scope=knowledge:read`, and
 `iat`, `nbf`, `exp`, `jti` are required. Lifetime is at most 120 seconds
@@ -222,7 +231,8 @@ token itself, per call, as the Solo Web BFF does: it reads Solo Web's signing ke
 bearer. No tool argument can change the subject, audience or scope.
 
 The key file is the MCP's own key, not Solo Web's: its public half is set as
-`KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY` on the API, and the private half lives in
+`KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY` on the API (and, for writes, in a `spaces=*` block of
+`KNOWLEDGE_API_AUTH_WRITE_KEYS`), and the private half lives in
 Infisical `/knowledge-mcp` and in `~/.config/solo-web/service-private.pem`.
 Revoke it by unsetting that variable; Solo Web is not affected.
 

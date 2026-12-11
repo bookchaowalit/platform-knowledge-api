@@ -84,6 +84,60 @@ class Response:
     payload: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class WriteGrant:
+    """One signing key trusted for knowledge:write, and the store spaces it may write."""
+
+    policy: AuthPolicy
+    spaces: frozenset[str] | None  # None: every configured space
+
+
+WRITE_KEY_RE = re.compile(
+    r"spaces=(?P<spaces>[^\n]*)\s*"
+    r"(?P<pem>-----BEGIN PUBLIC KEY-----.+?-----END PUBLIC KEY-----"
+    r"|-----BEGIN RSA PUBLIC KEY-----.+?-----END RSA PUBLIC KEY-----)",
+    re.DOTALL,
+)
+
+
+def write_grants_from_env() -> tuple[WriteGrant, ...] | None:
+    """Writers from KNOWLEDGE_API_AUTH_WRITE_KEYS: blocks of ``spaces=a,b`` (or ``*``) + one PEM key.
+
+    Read keys (KNOWLEDGE_API_AUTH_PUBLIC_KEY / _EXTRA_PUBLIC_KEY) never sign writes. Empty means
+    no writer; None means the value is set but invalid, so writes fail closed."""
+    raw = (
+        os.environ.get("KNOWLEDGE_API_AUTH_WRITE_KEYS", "").strip().replace("\\n", "\n")
+    )
+    if not raw:
+        return ()
+    issuer = os.environ.get("KNOWLEDGE_API_AUTH_ISSUER", "").strip()
+    subjects = frozenset(
+        s.strip()
+        for s in os.environ.get("KNOWLEDGE_API_AUTH_SUBJECTS", "").split(",")
+        if s.strip()
+    )
+    grants: list[WriteGrant] = []
+    consumed = 0
+    for match in WRITE_KEY_RE.finditer(raw):
+        if raw[consumed : match.start()].strip():
+            return None
+        consumed = match.end()
+        names = frozenset(
+            n.strip() for n in match.group("spaces").split(",") if n.strip()
+        )
+        if not names or ("*" in names and len(names) > 1):
+            return None
+        policy = AuthPolicy(
+            issuer, "knowledge-api", match.group("pem"), subjects, "knowledge:write"
+        )
+        if not policy.ready:
+            return None
+        grants.append(WriteGrant(policy, None if "*" in names else names))
+    if not grants or raw[consumed:].strip():
+        return None
+    return tuple(grants)
+
+
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -454,6 +508,7 @@ class KnowledgeApi:
         allowed_origins: tuple[str, ...] | None = None,
         auth_policy: AuthPolicy | None = None,
         write_policy: AuthPolicy | None = None,
+        write_grants: tuple[WriteGrant, ...] | None = None,
         store: Store | None = None,
     ) -> None:
         self.catalog = CatalogStore(catalog_path)
@@ -474,10 +529,16 @@ class KnowledgeApi:
         self.auth_policy = auth_policy or AuthPolicy.from_env(
             "KNOWLEDGE_API_", "knowledge-api", "knowledge:read"
         )
-        # Same trusted keys and owner subjects; only the scope differs, so a read token
-        # can never write and a write token can never read.
-        self.write_policy = write_policy or AuthPolicy.from_env(
-            "KNOWLEDGE_API_", "knowledge-api", "knowledge:write"
+        # Writers have their own keys (KNOWLEDGE_API_AUTH_WRITE_KEYS), each bound to the
+        # spaces it may write: a read key (Solo Web, Hub reader) can never sign a write.
+        # The scope still differs, so a write token can never read either.
+        # ``write_policy`` (tests) is one writer trusted for every space.
+        self.write_grants: tuple[WriteGrant, ...] | None = (
+            write_grants
+            if write_grants is not None
+            else (WriteGrant(write_policy, None),)
+            if write_policy is not None
+            else write_grants_from_env()
         )
         configured_origins = os.environ.get(
             "KNOWLEDGE_API_CORS_ORIGINS", "http://localhost:3300,http://localhost:3000"
@@ -498,6 +559,48 @@ class KnowledgeApi:
             )
         except AuthError as exc:
             raise ApiError(exc.status, exc.message, code=exc.code) from None
+
+    def _check_write_auth(
+        self, headers: Mapping[str, str], space: str | None = None
+    ) -> None:
+        """A knowledge:write token signed by a writer key; with ``space``, one it may write."""
+        grants = self.write_grants
+        if not grants:
+            if (
+                grants is not None
+                and self.environment == "development"
+                and not self.auth_policy.configured
+            ):
+                # Local fixture without JWT configuration: the static development token.
+                self._check_read_auth(headers)
+                return
+            raise ApiError(
+                503,
+                "Scoped write authorization is not configured",
+                code="writes_disabled",
+            )
+        unauthorized: AuthError | None = None
+        for grant in grants:
+            try:
+                grant.policy.authenticate(headers)
+            except AuthError as exc:
+                if exc.status != 401:
+                    raise ApiError(exc.status, exc.message, code=exc.code) from None
+                unauthorized = exc  # not this writer's key: try the next one
+                continue
+            if (
+                space is not None
+                and grant.spaces is not None
+                and space not in grant.spaces
+            ):
+                raise ApiError(
+                    403, "This writer may not write that space", code="forbidden"
+                )
+            return
+        assert unauthorized is not None
+        raise ApiError(
+            unauthorized.status, unauthorized.message, code=unauthorized.code
+        ) from None
 
     def _ready(self) -> Response:
         status, payload = readiness(self.auth_policy, self.environment, self.catalog)
@@ -830,9 +933,10 @@ class KnowledgeApi:
         if path not in routes:
             raise ApiError(404, "route not found", code="not_found")
         writing = method in {"PUT", "DELETE"}
-        self._check_read_auth(
-            headers, self.write_policy if writing else self.auth_policy
-        )
+        if writing:
+            self._check_write_auth(headers)
+        else:
+            self._check_read_auth(headers)
         if method not in routes[path]:
             raise ApiError(405, "method not allowed", code="method_not_allowed")
         if self.store is None:
@@ -841,6 +945,8 @@ class KnowledgeApi:
             )
         store = self.store
         space = self._one(query, "space", "missing_space")
+        if writing:
+            self._check_write_auth(headers, space)
         if path == "/api/v1/store/documents":
             page = store.list(
                 space,
@@ -903,16 +1009,17 @@ class KnowledgeApi:
         """Check authorization before a request body is read; None when it may proceed."""
         request_headers = {str(k).lower(): str(v) for k, v in headers.items()}
         path = urlsplit(target).path.rstrip("/") or "/"
-        if path.startswith("/api/v1/store/"):
-            policy = (
-                self.write_policy if method in {"PUT", "DELETE"} else self.auth_policy
-            )
-        elif path.startswith("/api/v1/knowledge"):
-            policy = self.auth_policy
-        else:
+        if not path.startswith(("/api/v1/store/", "/api/v1/knowledge")):
             return None
         try:
-            self._check_read_auth(request_headers, policy)
+            if path.startswith("/api/v1/store/") and method in {"PUT", "DELETE"}:
+                space = parse_qs(urlsplit(target).query).get("space", [])
+                # A writer bound to other spaces is refused before its body is read.
+                self._check_write_auth(
+                    request_headers, space[0] if len(space) == 1 else None
+                )
+            else:
+                self._check_read_auth(request_headers)
         except ApiError as exc:
             return Response(
                 exc.status, {"error": {"code": exc.code, "message": exc.message}}
