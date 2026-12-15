@@ -95,6 +95,26 @@ from `client.env` (read as data, mode 0600 required).
 `--prune` deletes store documents that are no longer in the source, before it writes, so a
 file that became a folder frees its name; deleted versions stay in the history.
 
+Past chats from the ChatGPT and Claude.ai apps come in with `scripts/chat_import.py`, from the
+data export either app sends (the zip as it is, its folder, or one `conversations.json`;
+ChatGPT's `conversations-NNN.json` shards too):
+
+```bash
+uv run python scripts/chat_import.py ~/Downloads/export.zip --dry-run   # counts and paths, writes nothing
+uv run python scripts/chat_import.py ~/Downloads/export.zip
+```
+
+Each conversation becomes one Markdown document,
+`sessions/imported/<provider>/<yyyy>/<yyyy-mm-dd>-<slug>-<key>.md` (`<key>` is a short hash of the
+conversation id), with front matter (provider, conversation id, title, created, updated, message
+count, export file and its sha256). ChatGPT threads follow the branch the app shows; private
+reasoning, tool calls and tool output are left out (`--with-tools` keeps the last two). A second
+run writes only what changed, with `if_version`, and finds a renamed conversation by its key, so
+there is never a duplicate. Text that looks like a key, token or password is replaced by
+`<hidden>` (the rules of the hub's session diary, which also hide long runs of letters mixed with
+digits), and a conversation that names the company is left out and only counted
+(`--skip-pattern REGEX` leaves more out). No message text is printed.
+
 The MCP adds `knowledge.store.list`, `.get`, `.history`, `.put` and `.delete`. Writes are
 off unless the MCP registration sets `KNOWLEDGE_MCP_WRITE=1`; they then mint a separate
 `knowledge:write` token. An agent can only write private documents (publishing is an owner
