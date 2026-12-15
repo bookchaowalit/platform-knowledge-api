@@ -40,7 +40,7 @@ from service_auth import AuthError, AuthPolicy, check_read_auth, is_loopback, re
 import gateway
 import gateway_http
 from _sentry import capture, init_sentry
-from document_store import PostgresStore, Store, StoreError
+from document_store import ChunkEmbedding, PostgresStore, Store, StoreError
 
 # The gateway's knowledge route carries up to 16 MiB (routes.json limits), as does this API.
 gateway.MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -58,6 +58,20 @@ MAX_PATH_LENGTH = 500
 # Store writes (SPEC-002): a 10 MiB document is about 13.4 MiB as base64 JSON.
 STORE_DOCUMENT = "/api/v1/store/document"
 STORE_READINESS = "/ready/store"
+# Search and its index (SPEC-004). A search body is a question and at most one vector.
+STORE_SEARCH = "/api/v1/store/search"
+STORE_INDEX = "/api/v1/store/index"
+STORE_INDEX_PENDING = "/api/v1/store/index/pending"
+STORE_INDEX_DOCUMENTS = "/api/v1/store/index/documents"
+STORE_INDEX_EMBEDDINGS = "/api/v1/store/index/embeddings"
+MAX_SEARCH_BYTES = 256 * 1024
+# (method, path) -> the largest body read for it; every other request is answered unread.
+BODY_ROUTES = {
+    ("PUT", STORE_DOCUMENT): 16 * 1024 * 1024,
+    ("PUT", STORE_INDEX_EMBEDDINGS): 16 * 1024 * 1024,
+    ("POST", STORE_SEARCH): MAX_SEARCH_BYTES,
+}
+SEARCH_FIELDS = frozenset({"q", "limit", "prefix", "embedding", "model"})
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 # Probe requests share one bounded wait and reuse a recent result.
 STORE_PROBE_WAIT = 1.0
@@ -496,7 +510,13 @@ def store_from_env() -> Store | None:
         if item.strip()
     )
     event_key = os.environ.get("KNOWLEDGE_EVENT_KEY", "").strip().encode() or None
-    return PostgresStore(url, spaces=spaces, event_key=event_key)
+    # SPEC-004: 0 stops chunking in the write transaction (the indexer then does it).
+    index_on_write = (
+        os.environ.get("KNOWLEDGE_STORE_INDEX_ON_WRITE", "1").strip() != "0"
+    )
+    return PostgresStore(
+        url, spaces=spaces, event_key=event_key, index_on_write=index_on_write
+    )
 
 
 class KnowledgeApi:
@@ -945,6 +965,106 @@ class KnowledgeApi:
             raise invalid
         return payload
 
+    @staticmethod
+    def _json_object(body: bytes | None, fields: frozenset[str]) -> dict[str, Any]:
+        try:
+            payload = json.loads(body or b"")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ApiError(400, "body must be JSON", code="invalid_json") from None
+        if not isinstance(payload, dict) or set(payload) - fields:
+            raise ApiError(400, "body does not match the contract", code="invalid_body")
+        return payload
+
+    def _search(self, store: Store, space: str, body: bytes | None) -> Response:
+        payload = self._json_object(body, SEARCH_FIELDS)
+        invalid = ApiError(400, "body does not match the contract", code="invalid_body")
+        limit = payload.get("limit", 10)
+        prefix = payload.get("prefix", "")
+        model = payload.get("model")
+        if (
+            not isinstance(payload.get("q"), str)
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not isinstance(prefix, str)
+            or (model is not None and not isinstance(model, str))
+        ):
+            raise invalid
+        result = store.search(
+            space,
+            payload["q"],
+            embedding=payload.get("embedding"),
+            model=model,
+            prefix=prefix,
+            limit=limit,
+        )
+        return Response(
+            200,
+            {
+                "space": space,
+                "mode": result.mode,
+                "results": [hit.to_payload() for hit in result.hits],
+            },
+        )
+
+    def _index_route(
+        self,
+        store: Store,
+        path: str,
+        space: str,
+        query: Mapping[str, list[str]],
+        body: bytes | None,
+    ) -> Response:
+        models = query.get("model")
+        model = models[0] if models else None
+        if path == STORE_INDEX:
+            status = store.index_status(space, model=model)
+            return Response(200, {"space": space, "index": status.to_payload()})
+        if path == STORE_INDEX_PENDING:
+            pending = store.index_pending(
+                space,
+                self._one(query, "model", "missing_model"),
+                limit=self._int(query, "limit", 64) or 0,
+            )
+            return Response(
+                200, {"space": space, "chunks": [c.to_payload() for c in pending]}
+            )
+        if path == STORE_INDEX_DOCUMENTS:
+            rebuild = (query.get("rebuild") or ["0"])[0]
+            if rebuild not in {"0", "1"}:
+                raise ApiError(400, "rebuild is 0 or 1", code="invalid_rebuild")
+            indexed, cursor = store.index_documents(
+                space,
+                after=(query.get("after") or [""])[0],
+                limit=self._int(query, "limit", 50) or 0,
+                rebuild=rebuild == "1",
+            )
+            return Response(200, {"space": space, "indexed": indexed, "next": cursor})
+        payload = self._json_object(body, frozenset({"model", "items"}))
+        invalid = ApiError(400, "body does not match the contract", code="invalid_body")
+        items = payload.get("items")
+        if not isinstance(payload.get("model"), str) or not isinstance(items, list):
+            raise invalid
+        embeddings: list[ChunkEmbedding] = []
+        for item in items:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"path", "version", "seq", "embedding"}
+                or not isinstance(item["path"], str)
+                or not isinstance(item["embedding"], list)
+                or any(
+                    isinstance(item[name], bool) or not isinstance(item[name], int)
+                    for name in ("version", "seq")
+                )
+            ):
+                raise invalid
+            embeddings.append(
+                ChunkEmbedding(
+                    item["path"], item["version"], item["seq"], tuple(item["embedding"])
+                )
+            )
+        updated = store.index_embed(space, payload["model"], embeddings)
+        return Response(200, {"space": space, "updated": updated})
+
     def _store_route(
         self,
         method: str,
@@ -957,6 +1077,11 @@ class KnowledgeApi:
             "/api/v1/store/documents": {"GET"},
             "/api/v1/store/document": {"GET", "PUT", "DELETE"},
             "/api/v1/store/history": {"GET"},
+            STORE_SEARCH: {"POST"},
+            STORE_INDEX: {"GET"},
+            STORE_INDEX_PENDING: {"GET"},
+            STORE_INDEX_DOCUMENTS: {"PUT"},
+            STORE_INDEX_EMBEDDINGS: {"PUT"},
         }
         if path not in routes:
             raise ApiError(404, "route not found", code="not_found")
@@ -975,6 +1100,10 @@ class KnowledgeApi:
         space = self._one(query, "space", "missing_space")
         if writing:
             self._check_write_auth(headers, space)
+        if path == STORE_SEARCH:
+            return self._search(store, space, body)
+        if path.startswith(STORE_INDEX):
+            return self._index_route(store, path, space, query, body)
         if path == "/api/v1/store/documents":
             page = store.list(
                 space,
@@ -1163,10 +1292,11 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
             refusal = self.api.preauthorize(
                 self.command, self.path, dict(self.headers.items())
             )
-            # Only a store PUT has a body; every other route is answered without reading one.
+            # Only the routes in BODY_ROUTES have a body; every other one is answered unread.
             target = urlsplit(self.path).path.rstrip("/")
-            if refusal is None and self.command == "PUT" and target == STORE_DOCUMENT:
-                body, refusal = self._read_body()
+            body_limit = BODY_ROUTES.get((self.command, target))
+            if refusal is None and body_limit is not None:
+                body, refusal = self._read_body(body_limit)
             if refusal is not None:
                 self.close_connection = True
                 self._write(refusal, origin=origin)
@@ -1189,7 +1319,9 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
         )
         self._write(response, origin=origin)
 
-    def _read_body(self) -> tuple[bytes | None, Response | None]:
+    def _read_body(
+        self, limit: int = MAX_REQUEST_BYTES
+    ) -> tuple[bytes | None, Response | None]:
         if self.headers.get("Transfer-Encoding"):
             return None, Response(
                 411,
@@ -1212,13 +1344,15 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
                 },
             )
         length = int(raw)
-        if length > MAX_REQUEST_BYTES:
+        if length > limit:
             return None, Response(
                 413,
                 {
                     "error": {
                         "code": "request_too_large",
-                        "message": "request body is larger than 16 MiB",
+                        "message": "request body is larger than this route allows"
+                        if limit < MAX_REQUEST_BYTES
+                        else "request body is larger than 16 MiB",
                     }
                 },
             )
@@ -1242,7 +1376,7 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
         if self.command == "OPTIONS":
             self.send_header(
-                "Access-Control-Allow-Methods", "GET, PUT, DELETE, OPTIONS"
+                "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"
             )
             self.send_header(
                 "Access-Control-Allow-Headers", "Accept, Authorization, Content-Type"

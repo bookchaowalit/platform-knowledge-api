@@ -4,8 +4,9 @@
     KNOWLEDGE_STORE_OWNER_DATABASE_URL=... uv run python scripts/store_migrate.py --runtime-role knowledge_runtime \
         [--relay-role knowledge_relay]
 
-Idempotent. The runtime role (the one in KNOWLEDGE_STORE_DATABASE_URL) gets only SELECT,
-INSERT, UPDATE and DELETE on the two store tables and INSERT (plus SELECT of id, for
+Idempotent and additive: it creates what is missing (the store tables, the search index
+of SPEC-004 and the pgvector extension it needs) and never drops or rewrites data. The runtime role (the one in KNOWLEDGE_STORE_DATABASE_URL) gets only SELECT,
+INSERT, UPDATE and DELETE on the two store tables and the two search index tables, and INSERT (plus SELECT of id, for
 ON CONFLICT) on store_outbox (SPEC-003),
 never DDL. The relay role gets only SELECT and UPDATE on store_outbox. Nothing secret is printed.
 """
@@ -38,6 +39,11 @@ def apply_grants(
     )
     conn.execute(
         f"GRANT INSERT, SELECT (id) ON {schema}.store_outbox TO {runtime_role}"
+    )
+    # SPEC-004: the search index is written with each document and by the indexer's API calls.
+    conn.execute(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON"
+        f" {schema}.store_chunks, {schema}.store_index_state TO {runtime_role}"
     )
     if relay_role:
         conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO {relay_role}")

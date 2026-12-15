@@ -5,6 +5,10 @@ and delete adds a version row, so nothing is ever overwritten in place. Two
 implementations share one contract: ``PostgresStore`` for the service and ``MemoryStore``
 for tests and local development. Paths are checked here, before any storage call, so
 neither implementation can store a traversing or secret-looking path.
+
+Search (SPEC-004): every write also cuts a text document into chunks with keyword terms
+(``search_index``), in the same transaction, so keyword search follows each version at
+once. Embedding vectors are made outside the service and added to those chunks later.
 """
 
 from __future__ import annotations
@@ -12,19 +16,27 @@ from __future__ import annotations
 import base64
 import builtins
 import hashlib
+import math
 import mimetypes
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import RLock
+from time import monotonic
 from typing import Any, Protocol
 
+import search_index as si
 from outbox import OUTBOX_INSERT_SQL, OUTBOX_SQL, document_event, enqueue
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_SEGMENT_BYTES = 255
 MAX_PATH_LENGTH = 500
 MAX_LIST_LIMIT = 1000
+MAX_INDEX_BATCH = 200
+MAX_EMBED_BATCH = 256
+# How long a missing search index is remembered before the tables are looked for again.
+INDEX_RECHECK_SECONDS = 60.0
 VISIBILITIES = frozenset({"private", "public"})
 MEDIA_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
 SPACE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -113,6 +125,87 @@ class Page:
     total: int
 
 
+@dataclass(frozen=True)
+class SearchHit:
+    path: str
+    title: str
+    heading: str
+    passage: str
+    score: float
+    version: int
+    matched: tuple[str, ...]
+    similarity: float | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "path": self.path,
+            "title": self.title,
+            "heading": self.heading,
+            "passage": self.passage,
+            "score": self.score,
+            "version": self.version,
+            "matched": list(self.matched),
+        }
+        if self.similarity is not None:
+            payload["similarity"] = round(self.similarity, 4)
+        return payload
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    hits: list[SearchHit]
+    mode: str  # "hybrid" when the query vector was used, else "keyword"
+
+
+@dataclass(frozen=True)
+class IndexStatus:
+    documents: int
+    indexed_documents: int
+    chunks: int
+    embedded_chunks: int
+
+    def to_payload(self) -> dict[str, int]:
+        return {
+            "documents": self.documents,
+            "indexed_documents": self.indexed_documents,
+            "chunks": self.chunks,
+            "embedded_chunks": self.embedded_chunks,
+        }
+
+
+@dataclass(frozen=True)
+class PendingChunk:
+    path: str
+    version: int
+    seq: int
+    text: str
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "version": self.version,
+            "seq": self.seq,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class ChunkEmbedding:
+    path: str
+    version: int
+    seq: int
+    embedding: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class IndexRow:
+    seq: int
+    title: str
+    heading: str
+    body: str
+    tokens: tuple[int, ...]
+
+
 class Store(Protocol):
     def list(
         self,
@@ -144,6 +237,31 @@ class Store(Protocol):
     ) -> DocumentMeta: ...
 
     def ping(self) -> None: ...
+
+    def search(
+        self,
+        space: str,
+        query: str,
+        *,
+        embedding: Sequence[float] | None = None,
+        model: str | None = None,
+        prefix: str = "",
+        limit: int = 10,
+    ) -> SearchResult: ...
+
+    def index_status(self, space: str, *, model: str | None = None) -> IndexStatus: ...
+
+    def index_documents(
+        self, space: str, *, after: str = "", limit: int = 50, rebuild: bool = False
+    ) -> tuple[int, str | None]: ...
+
+    def index_pending(
+        self, space: str, model: str, *, limit: int = 64
+    ) -> builtins.list[PendingChunk]: ...
+
+    def index_embed(
+        self, space: str, model: str, items: Sequence[ChunkEmbedding]
+    ) -> int: ...
 
 
 def is_text(media_type: str, content: bytes) -> bool:
@@ -238,6 +356,121 @@ def check_if_version(if_version: int | None) -> None:
         raise StoreError(400, "invalid_if_version", "if_version must be 0 or more")
 
 
+def check_query(query: str) -> str:
+    if not isinstance(query, str) or not 0 < len(query.strip()) <= si.MAX_QUERY_LENGTH:
+        raise StoreError(400, "invalid_query", "q must be 1 to 500 characters")
+    return query.strip()
+
+
+def check_search_limit(limit: int) -> None:
+    if isinstance(limit, bool) or not 1 <= limit <= si.MAX_SEARCH_LIMIT:
+        raise StoreError(400, "invalid_limit", "limit must be between 1 and 50")
+
+
+def check_batch(limit: int, maximum: int) -> None:
+    if isinstance(limit, bool) or not 1 <= limit <= maximum:
+        raise StoreError(400, "invalid_limit", f"limit must be between 1 and {maximum}")
+
+
+def check_model(model: str) -> str:
+    if not isinstance(model, str) or not si.MODEL_RE.fullmatch(model):
+        raise StoreError(400, "invalid_model", "model is not a valid model name")
+    return model
+
+
+def check_embedding(embedding: Sequence[float]) -> tuple[float, ...]:
+    invalid = StoreError(400, "invalid_embedding", "embedding is not a valid vector")
+    if (
+        not isinstance(embedding, list | tuple)
+        or not si.MIN_EMBEDDING_DIMS <= len(embedding) <= si.MAX_EMBEDDING_DIMS
+    ):
+        raise invalid
+    values: list[float] = []
+    for value in embedding:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise invalid
+        number = float(value)
+        if not math.isfinite(number):
+            raise invalid
+        values.append(number)
+    if not any(values):
+        raise invalid
+    return tuple(values)
+
+
+def check_vector_query(
+    embedding: Sequence[float] | None, model: str | None
+) -> tuple[tuple[float, ...], str] | None:
+    """A query vector always comes with the name of the model that made it."""
+    if embedding is None and model is None:
+        return None
+    if embedding is None or model is None:
+        raise StoreError(400, "invalid_embedding", "send embedding and model together")
+    return check_embedding(embedding), check_model(model)
+
+
+def wrong_dimensions() -> StoreError:
+    return StoreError(
+        400, "invalid_embedding", "embedding does not match the indexed model"
+    )
+
+
+def search_unavailable() -> StoreError:
+    return StoreError(503, "search_unavailable", "the search index is not set up")
+
+
+def index_rows(path: str, media_type: str, content: bytes) -> list[IndexRow]:
+    """The chunks of one document version; nothing for binary files, CSV or SVG."""
+    if not si.indexable(media_type):
+        return []
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    title = si.title_of(path, text)
+    return [
+        IndexRow(
+            chunk.seq,
+            title,
+            chunk.heading,
+            chunk.text,
+            # The path and title are searchable from every chunk (names, ids, dates).
+            tuple(si.term_ids(f"{path}\n{title}\n{chunk.heading}\n{chunk.text}")),
+        )
+        for chunk in si.chunks(text)
+    ]
+
+
+def make_hits(
+    best: Sequence[si.Fused],
+    rows: dict[si.Key, tuple[int, str, str, str]],
+    query: str,
+) -> list[SearchHit]:
+    """``rows`` maps (path, seq) to (version, title, heading, body)."""
+    hits: list[SearchHit] = []
+    for item in best:
+        row = rows.get(item.key)
+        if row is None:
+            continue  # the document changed between ranking and reading
+        version, title, heading, body = row
+        matched = (("keyword",) if item.keyword else ()) + (
+            ("meaning",) if item.similarity is not None else ()
+        )
+        hits.append(
+            SearchHit(
+                item.key[0],
+                title,
+                heading,
+                si.passage(body, query),
+                item.score,
+                version,
+                matched,
+                item.similarity,
+            )
+        )
+    return hits
+
+
 def parent_paths(path: str) -> list[str]:
     """Every directory above path: a/b/c.md -> [a, a/b]."""
     parts = path.split("/")[:-1]
@@ -278,9 +511,12 @@ class _Spaces:
 class MemoryStore(_Spaces):
     """In-process store with the same behaviour as PostgresStore (tests, local use)."""
 
-    def __init__(self, *, spaces: tuple[str, ...]) -> None:
+    def __init__(self, *, spaces: tuple[str, ...], index_on_write: bool = True) -> None:
         super().__init__(spaces)
+        self.index_on_write = index_on_write
         self._lock = RLock()
+        # (space, path) -> (version, chunker, rows); rows carry [model, embedding] once embedded.
+        self._index: dict[tuple[str, str], _MemoryIndex] = {}
         # (space, path) -> list of (meta, content or None for a delete), oldest first.
         self._versions: dict[
             tuple[str, str], list[tuple[DocumentMeta, bytes | None]]
@@ -395,6 +631,8 @@ class MemoryStore(_Spaces):
                 datetime.now(UTC),
             )
             self._versions.setdefault((space, path), []).append((meta, bytes(content)))
+            if self.index_on_write:
+                self._index_document(space, meta, content)
         return WriteResult(meta, changed=True)
 
     def delete(
@@ -421,7 +659,225 @@ class MemoryStore(_Spaces):
                 deleted=True,
             )
             self._versions[(space, path)].append((meta, None))
+            self._index.pop((space, path), None)
         return meta
+
+    def _index_document(self, space: str, meta: DocumentMeta, content: bytes) -> None:
+        self._index[(space, meta.path)] = _MemoryIndex(
+            meta.version,
+            si.CHUNKER_VERSION,
+            [
+                _MemoryChunk(row, frozenset(row.tokens))
+                for row in index_rows(meta.path, meta.media_type, content)
+            ],
+        )
+
+    def _live(
+        self, space: str, prefix: str = ""
+    ) -> builtins.list[tuple[str, int, _MemoryChunk]]:
+        """(path, version, chunk) of every chunk that belongs to a current version."""
+        found: builtins.list[tuple[str, int, _MemoryChunk]] = []
+        for (row_space, path), entry in sorted(self._index.items()):
+            current = self._current(space, path) if row_space == space else None
+            if (
+                current
+                and current[0].version == entry.version
+                and path.startswith(prefix)
+            ):
+                found.extend((path, entry.version, chunk) for chunk in entry.chunks)
+        return found
+
+    def search(
+        self,
+        space: str,
+        query: str,
+        *,
+        embedding: Sequence[float] | None = None,
+        model: str | None = None,
+        prefix: str = "",
+        limit: int = 10,
+    ) -> SearchResult:
+        self.check_space(space)
+        query = check_query(query)
+        check_prefix(prefix)
+        check_search_limit(limit)
+        vector_query = check_vector_query(embedding, model)
+        ids = si.query_ids(query)
+        with self._lock:
+            everything = self._live(space)
+            live = [item for item in everything if item[0].startswith(prefix)]
+            frequency = {
+                term: sum(1 for _, _, chunk in everything if term in chunk.tokens)
+                for term in ids
+            }
+            keyword = si.keyword_rank(
+                (((path, chunk.row.seq), chunk.tokens) for path, _, chunk in live),
+                ids,
+                total=len(everything),
+                frequency=frequency,
+            )
+            vector: list[tuple[si.Key, float]] = []
+            if vector_query:
+                values, name = vector_query
+                embedded = [
+                    item
+                    for item in everything
+                    if item[2].model == name and item[2].embedding is not None
+                ]
+                if embedded and len(embedded[0][2].embedding or ()) != len(values):
+                    raise wrong_dimensions()
+                scored = [
+                    ((path, chunk.row.seq), si.cosine(values, chunk.embedding or ()))
+                    for path, _, chunk in embedded
+                    if path.startswith(prefix)
+                ]
+                vector = sorted(scored, key=lambda i: (-i[1], i[0]))[: si.CANDIDATES]
+            rows = {
+                (path, chunk.row.seq): (
+                    version,
+                    chunk.row.title,
+                    chunk.row.heading,
+                    chunk.row.body,
+                )
+                for path, version, chunk in live
+            }
+        best = si.best_per_document(si.fuse(keyword, vector), limit)
+        return SearchResult(
+            make_hits(best, rows, query), "hybrid" if vector else "keyword"
+        )
+
+    def index_status(self, space: str, *, model: str | None = None) -> IndexStatus:
+        self.check_space(space)
+        if model is not None:
+            check_model(model)
+        with self._lock:
+            documents = [
+                path
+                for (s, path) in self._versions
+                if s == space and self._current(s, path)
+            ]
+            indexed = sum(1 for path in documents if not self._needs_index(space, path))
+            live = self._live(space)
+        embedded = sum(
+            1 for _, _, c in live if model and c.model == model and c.embedding
+        )
+        return IndexStatus(len(documents), indexed, len(live), embedded)
+
+    def _needs_index(self, space: str, path: str) -> bool:
+        current = self._current(space, path)
+        entry = self._index.get((space, path))
+        return current is not None and (
+            entry is None
+            or entry.version != current[0].version
+            or entry.chunker != si.CHUNKER_VERSION
+        )
+
+    def index_documents(
+        self, space: str, *, after: str = "", limit: int = 50, rebuild: bool = False
+    ) -> tuple[int, str | None]:
+        self.check_space(space)
+        check_after(after)
+        check_batch(limit, MAX_INDEX_BATCH)
+        with self._lock:
+            if not after:
+                for key in [k for k in self._index if k[0] == space]:
+                    if self._current(*key) is None:
+                        del self._index[key]
+            paths = sorted(
+                path
+                for (s, path) in self._versions
+                if s == space
+                and path > after
+                and self._current(s, path)
+                and (rebuild or self._needs_index(s, path))
+            )[:limit]
+            for path in paths:
+                current = self._current(space, path)
+                assert current is not None
+                self._index_document(space, *current)
+        return len(paths), (paths[-1] if len(paths) == limit else None)
+
+    def index_pending(
+        self, space: str, model: str, *, limit: int = 64
+    ) -> builtins.list[PendingChunk]:
+        self.check_space(space)
+        check_model(model)
+        check_batch(limit, MAX_EMBED_BATCH)
+        with self._lock:
+            return [
+                PendingChunk(
+                    path,
+                    version,
+                    chunk.row.seq,
+                    si.embedding_text(
+                        chunk.row.title, chunk.row.heading, chunk.row.body
+                    ),
+                )
+                for path, version, chunk in self._live(space)
+                if chunk.embedding is None or chunk.model != model
+            ][:limit]
+
+    def index_embed(
+        self, space: str, model: str, items: Sequence[ChunkEmbedding]
+    ) -> int:
+        self.check_space(space)
+        check_model(model)
+        checked = check_embeddings(items)
+        with self._lock:
+            live = {
+                (path, version, chunk.row.seq): chunk
+                for path, version, chunk in self._live(space)
+            }
+            known = next(
+                (
+                    len(c.embedding)
+                    for c in live.values()
+                    if c.model == model and c.embedding
+                ),
+                None,
+            )
+            if checked and known is not None and known != len(checked[0].embedding):
+                raise wrong_dimensions()
+            updated = 0
+            for item in checked:
+                chunk = live.get((item.path, item.version, item.seq))
+                if chunk is not None:
+                    chunk.model, chunk.embedding = model, item.embedding
+                    updated += 1
+        return updated
+
+
+@dataclass
+class _MemoryChunk:
+    row: IndexRow
+    tokens: frozenset[int]
+    model: str | None = None
+    embedding: tuple[float, ...] | None = None
+
+
+@dataclass
+class _MemoryIndex:
+    version: int
+    chunker: int
+    chunks: list[_MemoryChunk]
+
+
+def check_embeddings(items: Sequence[ChunkEmbedding]) -> list[ChunkEmbedding]:
+    """Validated items of one batch: safe paths, and one vector size for all of them."""
+    if not 0 < len(items) <= MAX_EMBED_BATCH:
+        raise StoreError(400, "invalid_body", "send 1 to 256 embeddings")
+    checked = [
+        ChunkEmbedding(
+            check_path(item.path),
+            item.version,
+            item.seq,
+            check_embedding(item.embedding),
+        )
+        for item in items
+    ]
+    if len({len(item.embedding) for item in checked}) != 1:
+        raise wrong_dimensions()
+    return checked
 
 
 SCHEMA_SQL = """
@@ -452,6 +908,71 @@ CREATE TABLE IF NOT EXISTS {schema}.store_versions (
 );
 """
 
+# SPEC-004. One row per chunk of a document's current version: its text, keyword term hashes
+# and, once the indexer has run, the embedding and the model that made it. store_index_state
+# records which version of each document was chunked (and with which chunker), so documents
+# written before the index existed, or while it failed, are found and chunked later.
+SEARCH_SCHEMA_SQL = """
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS {schema}.store_index_state (
+    space text NOT NULL,
+    path text NOT NULL,
+    version integer NOT NULL,
+    chunker integer NOT NULL,
+    chunks integer NOT NULL,
+    indexed_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (space, path)
+);
+CREATE TABLE IF NOT EXISTS {schema}.store_chunks (
+    space text NOT NULL,
+    path text NOT NULL,
+    seq integer NOT NULL,
+    version integer NOT NULL,
+    title text NOT NULL,
+    heading text NOT NULL,
+    body text NOT NULL,
+    tokens integer[] NOT NULL,
+    model text,
+    embedding vector,
+    PRIMARY KEY (space, path, seq)
+);
+CREATE INDEX IF NOT EXISTS store_chunks_tokens
+    ON {schema}.store_chunks USING gin (tokens);
+"""
+
+# Chunks of current versions only: a chunk whose document moved on (its re-chunk failed) is
+# never returned.
+LIVE_CHUNKS = (
+    "{chunks} c JOIN {documents} d"
+    " ON d.space = c.space AND d.path = c.path AND d.version = c.version"
+)
+KEYWORD_SQL = (
+    "WITH q AS (SELECT unnest(%(ids)s::integer[]) AS tok),"
+    " total AS (SELECT count(*)::float8 AS n FROM "
+    + LIVE_CHUNKS
+    + " WHERE c.space = %(space)s),"
+    " df AS (SELECT q.tok, count(*)::float8 AS n FROM q JOIN " + LIVE_CHUNKS + ""
+    " ON c.tokens @> ARRAY[q.tok] WHERE c.space = %(space)s GROUP BY q.tok),"
+    " live AS (SELECT c.path, c.seq, c.tokens FROM " + LIVE_CHUNKS + ""
+    " WHERE c.space = %(space)s AND starts_with(c.path, %(prefix)s)"
+    " AND c.tokens && %(ids)s::integer[])"
+    " SELECT live.path, live.seq,"
+    " sum(ln(1 + (total.n - df.n + 0.5) / (df.n + 0.5)))::float8 AS score,"
+    " (SELECT sum(ln(1 + (total.n - coalesce(df.n, 0) + 0.5) / (coalesce(df.n, 0) + 0.5)))"
+    " FROM q LEFT JOIN df USING (tok) CROSS JOIN total)::float8 AS possible"
+    " FROM live JOIN df ON live.tokens @> ARRAY[df.tok] CROSS JOIN total"
+    " GROUP BY live.path, live.seq"
+    ' ORDER BY score DESC, live.path COLLATE "C", live.seq LIMIT %(limit)s'
+)
+VECTOR_SQL = (
+    "SELECT c.path, c.seq, (1 - (c.embedding <=> %(vector)s::vector))::float8 AS similarity"
+    " FROM " + LIVE_CHUNKS + " WHERE c.space = %(space)s"
+    " AND starts_with(c.path, %(prefix)s) AND c.model = %(model)s"
+    " AND c.embedding IS NOT NULL"
+    ' ORDER BY c.embedding <=> %(vector)s::vector, c.path COLLATE "C", c.seq'
+    " LIMIT %(limit)s"
+)
+
 META_COLUMNS = "path, sha256, size, media_type, visibility, version, updated_at"
 DOCUMENT_UPSERT_SQL = (
     "INSERT INTO {documents}"
@@ -477,9 +998,14 @@ class PostgresStore(_Spaces):
         min_size: int = 0,
         max_size: int = 4,
         event_key: bytes | None = None,
+        index_on_write: bool = True,
     ) -> None:
         super().__init__(spaces)
         self.event_key = event_key  # SPEC-003: keys private path hashes in events
+        # SPEC-004: chunk each written version in its transaction (off: the indexer does it).
+        self.index_on_write = index_on_write
+        self._index_found = False
+        self._index_checked = -math.inf
         if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
             raise ValueError("schema must be a plain lower-case identifier")
         from psycopg_pool import ConnectionPool
@@ -500,11 +1026,15 @@ class PostgresStore(_Spaces):
     def close(self) -> None:
         self.pool.close()
 
-    def migrate(self) -> None:
+    def migrate(self, *, search: bool = True) -> None:
+        """Create what is missing; nothing is dropped or rewritten. ``search=False`` leaves
+        the SPEC-004 tables (and the pgvector extension) out."""
         with self.pool.connection() as conn:
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
             conn.execute(SCHEMA_SQL.format(schema=self.schema))
             conn.execute(OUTBOX_SQL.format(schema=self.schema))
+            if search:
+                conn.execute(SEARCH_SCHEMA_SQL.format(schema=self.schema))
 
     def drop_schema(self) -> None:
         with self.pool.connection() as conn:
@@ -580,6 +1110,322 @@ class PostgresStore(_Spaces):
     @property
     def _versions(self) -> str:
         return f"{self.schema}.store_versions"
+
+    @property
+    def _chunks(self) -> str:
+        return f"{self.schema}.store_chunks"
+
+    @property
+    def _state(self) -> str:
+        return f"{self.schema}.store_index_state"
+
+    def _sql(self, template: str) -> str:
+        return template.format(chunks=self._chunks, documents=self._documents)
+
+    def _index_available(self, conn: Any) -> bool:
+        """True once the SPEC-004 tables exist. The service runs before that migration too:
+        writes then skip the index and search answers 503."""
+        if self._index_found:
+            return True
+        if monotonic() - self._index_checked < INDEX_RECHECK_SECONDS:
+            return False
+        row = conn.execute(
+            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            (self._chunks, self._state),
+        ).fetchone()
+        self._index_checked = monotonic()
+        self._index_found = bool(row and row[0])
+        return self._index_found
+
+    def _require_index(self, conn: Any) -> None:
+        if not self._index_available(conn):
+            raise search_unavailable()
+
+    def _write_index(
+        self,
+        conn: Any,
+        space: str,
+        path: str,
+        version: int,
+        media_type: str,
+        content: bytes,
+    ) -> int:
+        """Replace one document's chunks with those of ``version`` (embeddings start empty)."""
+        rows = index_rows(path, media_type, content)
+        conn.execute(
+            f"DELETE FROM {self._chunks} WHERE space = %s AND path = %s", (space, path)
+        )
+        if rows:
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    f"INSERT INTO {self._chunks}"
+                    " (space, path, seq, version, title, heading, body, tokens)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    [
+                        (
+                            space,
+                            path,
+                            row.seq,
+                            version,
+                            row.title,
+                            row.heading,
+                            row.body,
+                            list(row.tokens),
+                        )
+                        for row in rows
+                    ],
+                )
+        conn.execute(
+            f"INSERT INTO {self._state} (space, path, version, chunker, chunks)"
+            " VALUES (%s, %s, %s, %s, %s)"
+            " ON CONFLICT (space, path) DO UPDATE SET version = EXCLUDED.version,"
+            " chunker = EXCLUDED.chunker, chunks = EXCLUDED.chunks, indexed_at = now()",
+            (space, path, version, si.CHUNKER_VERSION, len(rows)),
+        )
+        return len(rows)
+
+    def _drop_index(self, conn: Any, space: str, path: str) -> None:
+        for table in (self._chunks, self._state):
+            conn.execute(
+                f"DELETE FROM {table} WHERE space = %s AND path = %s", (space, path)
+            )
+
+    def _follow_write(
+        self,
+        conn: Any,
+        space: str,
+        path: str,
+        version: int | None,
+        media_type: str = "",
+        content: bytes = b"",
+    ) -> None:
+        """Keep the index in step with a write (``version`` None: a delete), inside the
+        write's transaction but behind a savepoint: an index failure never fails the write.
+        A document it skipped has no matching store_index_state row, so the indexer
+        (``index_documents``) chunks it later."""
+        import psycopg
+
+        if not self.index_on_write or not self._index_available(conn):
+            return
+        try:
+            with conn.transaction():
+                if version is None:
+                    self._drop_index(conn, space, path)
+                else:
+                    self._write_index(conn, space, path, version, media_type, content)
+        except psycopg.Error:
+            return
+
+    def search(
+        self,
+        space: str,
+        query: str,
+        *,
+        embedding: Sequence[float] | None = None,
+        model: str | None = None,
+        prefix: str = "",
+        limit: int = 10,
+    ) -> SearchResult:
+        self.check_space(space)
+        query = check_query(query)
+        check_prefix(prefix)
+        check_search_limit(limit)
+        vector_query = check_vector_query(embedding, model)
+        ids = si.query_ids(query)
+        keyword: list[tuple[si.Key, float]] = []
+        vector: list[tuple[si.Key, float]] = []
+        rows: dict[si.Key, tuple[int, str, str, str]] = {}
+        with self.pool.connection() as conn:
+            self._require_index(conn)
+            if ids:
+                # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- KEYWORD_SQL is a module constant on the validated schema; every value is a bound parameter
+                found = conn.execute(
+                    self._sql(KEYWORD_SQL),
+                    {
+                        "ids": ids,
+                        "space": space,
+                        "prefix": prefix,
+                        "limit": si.CANDIDATES,
+                    },
+                ).fetchall()
+                keyword = si.strong_matches(
+                    [((str(r[0]), int(r[1])), float(r[2])) for r in found],
+                    float(found[0][3]) if found else 0.0,
+                )
+            if vector_query:
+                values, name = vector_query
+                if self._model_dimensions(conn, space, name) not in (None, len(values)):
+                    raise wrong_dimensions()
+                # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- VECTOR_SQL is a module constant on the validated schema; every value is a bound parameter
+                found = conn.execute(
+                    self._sql(VECTOR_SQL),
+                    {
+                        "vector": si.vector_literal(values),
+                        "space": space,
+                        "prefix": prefix,
+                        "model": name,
+                        "limit": si.CANDIDATES,
+                    },
+                ).fetchall()
+                vector = [((str(r[0]), int(r[1])), float(r[2])) for r in found]
+            best = si.best_per_document(si.fuse(keyword, vector), limit)
+            if best:
+                found = conn.execute(
+                    "SELECT c.path, c.seq, c.version, c.title, c.heading, c.body FROM "
+                    + self._sql(LIVE_CHUNKS)
+                    + " WHERE c.space = %s AND c.path = ANY(%s)",
+                    (space, [item.key[0] for item in best]),
+                ).fetchall()
+                rows = {
+                    (str(r[0]), int(r[1])): (int(r[2]), str(r[3]), str(r[4]), str(r[5]))
+                    for r in found
+                }
+        return SearchResult(
+            make_hits(best, rows, query), "hybrid" if vector else "keyword"
+        )
+
+    def _model_dimensions(self, conn: Any, space: str, model: str) -> int | None:
+        row = conn.execute(
+            f"SELECT vector_dims(embedding) FROM {self._chunks}"
+            " WHERE space = %s AND model = %s AND embedding IS NOT NULL LIMIT 1",
+            (space, model),
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def index_status(self, space: str, *, model: str | None = None) -> IndexStatus:
+        self.check_space(space)
+        if model is not None:
+            check_model(model)
+        with self.pool.connection() as conn:
+            self._require_index(conn)
+            row = conn.execute(
+                f"SELECT (SELECT count(*) FROM {self._documents} WHERE space = %(space)s),"
+                f" (SELECT count(*) FROM {self._state} s JOIN {self._documents} d"
+                " ON d.space = s.space AND d.path = s.path AND d.version = s.version"
+                " WHERE s.space = %(space)s AND s.chunker = %(chunker)s),"
+                " (SELECT count(*) FROM " + self._sql(LIVE_CHUNKS) + ""
+                " WHERE c.space = %(space)s),"
+                " (SELECT count(*) FROM " + self._sql(LIVE_CHUNKS) + ""
+                " WHERE c.space = %(space)s AND c.model = %(model)s"
+                " AND c.embedding IS NOT NULL)",
+                {"space": space, "chunker": si.CHUNKER_VERSION, "model": model},
+            ).fetchone()
+        assert row is not None
+        return IndexStatus(int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+
+    def index_documents(
+        self, space: str, *, after: str = "", limit: int = 50, rebuild: bool = False
+    ) -> tuple[int, str | None]:
+        """Chunk up to ``limit`` documents after ``after`` (path order): those whose current
+        version is not chunked yet, or with ``rebuild`` every one (their embeddings start
+        again). Returns how many were chunked and the cursor for the next call, or None."""
+        self.check_space(space)
+        check_after(after)
+        check_batch(limit, MAX_INDEX_BATCH)
+        stale = (
+            ""
+            if rebuild
+            else " AND NOT EXISTS (SELECT 1 FROM "
+            + self._state
+            + " s WHERE s.space = d.space AND s.path = d.path"
+            " AND s.version = d.version AND s.chunker = %(chunker)s)"
+        )
+        with self.pool.connection() as conn:
+            self._require_index(conn)
+            if not after:
+                # Index rows of documents that no longer exist (a delete whose index step failed).
+                for table in (self._chunks, self._state):
+                    conn.execute(
+                        f"DELETE FROM {table} x WHERE x.space = %s AND NOT EXISTS"
+                        f" (SELECT 1 FROM {self._documents} d"
+                        " WHERE d.space = x.space AND d.path = x.path)",
+                        (space,),
+                    )
+            found = conn.execute(
+                f"SELECT d.path FROM {self._documents} d WHERE d.space = %(space)s"
+                ' AND d.path COLLATE "C" > %(after)s'
+                + stale
+                + ' ORDER BY d.path COLLATE "C" LIMIT %(limit)s',
+                {
+                    "space": space,
+                    "after": after,
+                    "limit": limit,
+                    "chunker": si.CHUNKER_VERSION,
+                },
+            ).fetchall()
+            conn.commit()
+            paths = [str(row[0]) for row in found]
+            for path in paths:
+                with conn.transaction():
+                    # The same lock as a write, so a concurrent put cannot interleave.
+                    self._lock_path(conn, space, path)
+                    row = conn.execute(
+                        f"SELECT version, media_type, content FROM {self._documents}"
+                        " WHERE space = %s AND path = %s",
+                        (space, path),
+                    ).fetchone()
+                    if row is not None:
+                        self._write_index(
+                            conn, space, path, int(row[0]), str(row[1]), bytes(row[2])
+                        )
+        return len(paths), (paths[-1] if len(paths) == limit else None)
+
+    def index_pending(
+        self, space: str, model: str, *, limit: int = 64
+    ) -> builtins.list[PendingChunk]:
+        """Chunks that have no embedding from ``model`` yet, in path order."""
+        self.check_space(space)
+        check_model(model)
+        check_batch(limit, MAX_EMBED_BATCH)
+        with self.pool.connection() as conn:
+            self._require_index(conn)
+            rows = conn.execute(
+                "SELECT c.path, c.version, c.seq, c.title, c.heading, c.body FROM "
+                + self._sql(LIVE_CHUNKS)
+                + " WHERE c.space = %s"
+                " AND (c.embedding IS NULL OR c.model IS DISTINCT FROM %s)"
+                ' ORDER BY c.path COLLATE "C", c.seq LIMIT %s',
+                (space, model, limit),
+            ).fetchall()
+        return [
+            PendingChunk(
+                str(r[0]),
+                int(r[1]),
+                int(r[2]),
+                si.embedding_text(str(r[3]), str(r[4]), str(r[5])),
+            )
+            for r in rows
+        ]
+
+    def index_embed(
+        self, space: str, model: str, items: Sequence[ChunkEmbedding]
+    ) -> int:
+        """Store embeddings for chunks of exactly the named versions; an item for a version
+        that has since changed is ignored. Returns how many chunks were updated."""
+        self.check_space(space)
+        check_model(model)
+        checked = check_embeddings(items)
+        with self.pool.connection() as conn, conn.transaction():
+            self._require_index(conn)
+            known = self._model_dimensions(conn, space, model)
+            if known is not None and known != len(checked[0].embedding):
+                raise wrong_dimensions()
+            updated = 0
+            for item in checked:
+                cursor = conn.execute(
+                    f"UPDATE {self._chunks} SET model = %s, embedding = %s::vector"
+                    " WHERE space = %s AND path = %s AND seq = %s AND version = %s",
+                    (
+                        model,
+                        si.vector_literal(item.embedding),
+                        space,
+                        item.path,
+                        item.seq,
+                        item.version,
+                    ),
+                )
+                updated += max(cursor.rowcount, 0)
+        return updated
 
     @staticmethod
     def _meta(row: tuple[Any, ...], *, deleted: bool = False) -> DocumentMeta:
@@ -756,6 +1602,7 @@ class PostgresStore(_Spaces):
                     event_key=self.event_key,
                 ),
             )
+            self._follow_write(conn, space, path, version, resolved, content)
         assert row is not None
         return WriteResult(self._meta(row), changed=True)
 
@@ -807,5 +1654,6 @@ class PostgresStore(_Spaces):
                     event_key=self.event_key,
                 ),
             )
+            self._follow_write(conn, space, path, None)
         assert row is not None
         return self._meta(row, deleted=True)

@@ -18,12 +18,14 @@ API_KEY = mod.URL_KEY
 READS = {
     "knowledge.search",
     "knowledge.document.get",
+    "knowledge.store.search",
     "knowledge.store.list",
     "knowledge.store.get",
     "knowledge.store.history",
 }
 WRITES = {"knowledge.store.put", "knowledge.store.delete"}
 ARGS = {
+    "knowledge.store.search": {"q": "plan"},
     "knowledge.document.get": {"path": "docs/a.md"},
     "knowledge.store.get": {"path": "notes/a.md"},
     "knowledge.store.history": {"path": "notes/a.md"},
@@ -492,11 +494,81 @@ def test_store_tools_call_the_api_with_their_own_scope():
     assert len(fake.requests) == 3
 
 
+def test_store_search_posts_the_question_and_a_local_vector():
+    """SPEC-004 AC-10: one read-scoped call; the vector is made here, never by the API."""
+    import json as _json
+
+    fake = Fake(body={"space": "knowledge-base", "mode": "hybrid", "results": []})
+    asked: list[str] = []
+
+    def embed(text: str):
+        asked.append(text)
+        return "toy/model@1", [0.25] * 8
+
+    srv = build_server(fake.client(), lambda: "read-tok", embed=embed).server
+    assert "knowledge.store.search" in names(srv)
+    call(srv, "knowledge.store.search", {"q": "สำรองข้อมูลไว้ที่ไหน", "prefix": "ops/"})
+    (request,) = fake.requests
+    assert request.method == "POST"
+    assert request.url.path == "/api/v1/store/search"
+    assert dict(request.url.params) == {"space": "knowledge-base"}
+    assert request.headers["authorization"] == "Bearer read-tok"
+    assert _json.loads(request.content) == {
+        "q": "สำรองข้อมูลไว้ที่ไหน",
+        "limit": 8,
+        "prefix": "ops/",
+        "model": "toy/model@1",
+        "embedding": [0.25] * 8,
+    }
+    assert asked == ["สำรองข้อมูลไว้ที่ไหน"]
+
+    # Without a local model (or when it fails) the same tool searches by keywords only.
+    for local in (None, lambda text: None):
+        fake = Fake()
+        srv = build_server(fake.client(), lambda: "read-tok", embed=local).server
+        call(srv, "knowledge.store.search", {"q": "backup", "limit": 3})
+        assert _json.loads(fake.requests[0].content) == {"q": "backup", "limit": 3}
+    for bad in ({}, {"q": ""}, {"q": "x" * 501}, {"q": "x", "limit": 51}):
+        with pytest.raises(ToolError, match="invalid_arguments"):
+            call(srv, "knowledge.store.search", bad)
+
+
+def test_the_local_embedder_falls_back_to_keywords(monkeypatch):
+    import sys
+    import types
+
+    class Model:
+        name = "toy/model@1"
+
+        def __init__(self, threads):
+            self.threads = threads
+
+        def query(self, text):
+            if text == "boom":
+                raise RuntimeError("SECRET_MARKER")
+            return [1, 0.5]
+
+    monkeypatch.setitem(sys.modules, "embedder", types.SimpleNamespace(Embedder=Model))
+    embed = mod.local_embedder()
+    assert embed("hello") == ("toy/model@1", [1.0, 0.5])
+    assert embed("boom") is None
+
+    def missing(threads):
+        raise RuntimeError("no model here")
+
+    monkeypatch.setitem(
+        sys.modules, "embedder", types.SimpleNamespace(Embedder=missing)
+    )
+    embed = mod.local_embedder()
+    assert embed("hello") is None
+    assert embed("again") is None  # decided once, not retried on every search
+
+
 def test_main_is_read_only_unless_writes_are_opted_in(monkeypatch):
     seen: dict[str, object] = {}
 
-    def fake_build(client, token, *, read_only, write_token=None):
-        seen.update(read_only=read_only, write_token=write_token)
+    def fake_build(client, token, *, read_only, write_token=None, embed=None):
+        seen.update(read_only=read_only, write_token=write_token, embed=embed)
 
         class Box:
             class server:
@@ -512,6 +584,7 @@ def test_main_is_read_only_unless_writes_are_opted_in(monkeypatch):
     monkeypatch.delenv("KNOWLEDGE_MCP_WRITE", raising=False)
     mod.main()
     assert (seen["read_only"], seen["write_token"]) == (True, None)
+    assert callable(seen["embed"])  # SPEC-004: questions are embedded on this machine
     monkeypatch.setenv("KNOWLEDGE_MCP_WRITE", "1")
     mod.main()
     assert seen["read_only"] is False

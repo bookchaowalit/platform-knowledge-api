@@ -615,6 +615,42 @@ class StoreList(Strict):
     offset: int = Field(default=0, ge=0)
 
 
+class StoreSearch(Strict):
+    space: str = SPACE_FIELD
+    q: str = Field(min_length=1, max_length=500)
+    prefix: str = Field(default="", max_length=500)
+    limit: int = Field(default=8, ge=1, le=50)
+
+
+# A local embedding function: the question -> (model name, vector), or None when the model
+# is not on this machine (the search is then by keywords only).
+EmbedQuery = Callable[[str], "tuple[str, list[float]] | None"]
+
+
+def local_embedder() -> EmbedQuery:
+    """Embed questions with the local model (SPEC-004), loaded on the first search. Nothing
+    is downloaded here; without the model or the embed extra every search is keyword-only."""
+    state: dict[str, Any] = {}
+
+    def embed(text: str) -> tuple[str, list[float]] | None:
+        if "embedder" not in state:
+            try:
+                from embedder import Embedder
+
+                state["embedder"] = Embedder(threads=4)
+            except Exception:  # noqa: BLE001 - not installed or not downloaded: keyword-only, and no error text
+                state["embedder"] = None
+        model = state["embedder"]
+        if model is None:
+            return None
+        try:
+            return str(model.name), [float(v) for v in model.query(text)]
+        except Exception:  # noqa: BLE001 - a failed embedding falls back to keywords; the text is never echoed
+            return None
+
+    return embed
+
+
 class StoreRef(Strict):
     space: str = SPACE_FIELD
     path: str = Field(min_length=1, max_length=500)
@@ -651,11 +687,14 @@ def build_server(
     read_only: bool = True,
     server: StrictMCPServer | None = None,
     write_token: Callable[[], str] | None = None,
+    embed: EmbedQuery | None = None,
 ) -> Toolbox:
     box = Toolbox(
         "knowledge",
-        "Solo Empire knowledge: catalog metadata search, and the hosted document store "
-        "(knowledge.store.*), which holds the documents themselves. Store writes keep "
+        "Solo Empire knowledge: the hosted document store (knowledge.store.*), which holds "
+        "the documents themselves, and catalog metadata search. To find what a document "
+        "says, ask knowledge.store.search a question in Thai or English, then read the "
+        "document with knowledge.store.get. Store writes keep "
         "every version; pass if_version from a read to avoid overwriting newer edits.",
         client,
         token,
@@ -667,7 +706,8 @@ def build_server(
     @box.tool(
         "knowledge.search",
         Search,
-        "Search the document catalog metadata by text, area, type, status or tag.",
+        "Search the document catalog metadata by text, area, type, status or tag. "
+        "It does not read document bodies: use knowledge.store.search for that.",
     )
     def search(a: Search) -> Any:
         return box.call("GET", "/api/v1/knowledge", params=query(a))
@@ -679,6 +719,25 @@ def build_server(
     )
     def document_get(a: DocumentRef) -> Any:
         return box.call("GET", "/api/v1/knowledge/document", params=query(a))
+
+    @box.tool(
+        "knowledge.store.search",
+        StoreSearch,
+        "Find stored documents by meaning and keywords: ask a question or give words, in "
+        "Thai or English. Returns the best documents with path, title, the matching "
+        "passage and a score from 0 to 1; mode is 'hybrid' when meaning was used, "
+        "'keyword' when only words were. Read a result with knowledge.store.get.",
+    )
+    def store_search(a: StoreSearch) -> Any:
+        body: dict[str, Any] = {"q": a.q, "limit": a.limit}
+        if a.prefix:
+            body["prefix"] = a.prefix
+        vector = embed(a.q) if embed is not None else None
+        if vector is not None:
+            body["model"], body["embedding"] = vector
+        return box.call(
+            "POST", "/api/v1/store/search", params={"space": a.space}, body=body
+        )
 
     @box.tool(
         "knowledge.store.list",
@@ -834,6 +893,7 @@ def main() -> None:
         mint,
         read_only=not writable,
         write_token=(lambda: mint(scope=WRITE_SCOPE)) if writable else None,
+        embed=local_embedder(),
     ).server.run("stdio")
 
 
