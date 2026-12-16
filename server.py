@@ -23,6 +23,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -58,6 +59,16 @@ MAX_PATH_LENGTH = 500
 # Store writes (SPEC-002): a 10 MiB document is about 13.4 MiB as base64 JSON.
 STORE_DOCUMENT = "/api/v1/store/document"
 STORE_READINESS = "/ready/store"
+# Inbox (append-only notes from outside AIs): one route, one space, one scope (knowledge:inbox).
+STORE_INBOX = "/api/v1/store/inbox"
+INBOX_SPACE = "knowledge-base"
+INBOX_FIELDS = frozenset({"source", "title", "content", "tags"})
+INBOX_SOURCES = frozenset({"chatgpt", "claude", "codex", "other"})
+INBOX_MAX_TITLE = 200
+INBOX_MAX_CONTENT_BYTES = 64 * 1024
+INBOX_MAX_TAGS = 10
+INBOX_MAX_TAG = 40
+INBOX_TAG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 # Probe requests share one bounded wait and reuse a recent result.
 STORE_PROBE_WAIT = 1.0
@@ -108,9 +119,19 @@ def write_grants_from_env() -> tuple[WriteGrant, ...] | None:
 
     Read keys (KNOWLEDGE_API_AUTH_PUBLIC_KEY / _EXTRA_PUBLIC_KEY) never sign writes. Empty means
     no writer; None means the value is set but invalid, so writes fail closed."""
-    raw = (
-        os.environ.get("KNOWLEDGE_API_AUTH_WRITE_KEYS", "").strip().replace("\\n", "\n")
-    )
+    return _grants_from_env("KNOWLEDGE_API_AUTH_WRITE_KEYS", "knowledge:write")
+
+
+def inbox_grants_from_env() -> tuple[WriteGrant, ...] | None:
+    """Inbox writers from KNOWLEDGE_API_AUTH_INBOX_KEYS, same format as the write keys.
+
+    Only a knowledge:inbox token signed by one of these keys passes the inbox route; a key
+    in the read or write lists gets no inbox access unless it is also listed here."""
+    return _grants_from_env("KNOWLEDGE_API_AUTH_INBOX_KEYS", "knowledge:inbox")
+
+
+def _grants_from_env(env_name: str, scope: str) -> tuple[WriteGrant, ...] | None:
+    raw = os.environ.get(env_name, "").strip().replace("\\n", "\n")
     if not raw:
         return ()
     issuer = os.environ.get("KNOWLEDGE_API_AUTH_ISSUER", "").strip()
@@ -131,7 +152,7 @@ def write_grants_from_env() -> tuple[WriteGrant, ...] | None:
         if not names or ("*" in names and len(names) > 1):
             return None
         policy = AuthPolicy(
-            issuer, "knowledge-api", match.group("pem"), subjects, "knowledge:write"
+            issuer, "knowledge-api", match.group("pem"), subjects, scope
         )
         if not policy.ready:
             return None
@@ -143,6 +164,27 @@ def write_grants_from_env() -> tuple[WriteGrant, ...] | None:
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def inbox_document(
+    *, title: str, source: str, tags: list[str], received_at: str, content: bytes
+) -> bytes:
+    """A note as Markdown: YAML frontmatter, then the caller's content verbatim.
+
+    Each frontmatter value is a JSON scalar (ASCII, escaped), which is a valid YAML
+    double-quoted string, so a title cannot add keys or break the frontmatter."""
+    head = [
+        "---",
+        f"title: {json.dumps(title)}",
+        f"source: {source}",
+        f"tags: {json.dumps(tags)}",
+        f"received_at: {json.dumps(received_at)}",
+        "status: inbox",
+        "---",
+        "",
+        "",
+    ]
+    return "\n".join(head).encode("utf-8") + content
 
 
 def default_catalog_path() -> Path:
@@ -512,6 +554,8 @@ class KnowledgeApi:
         auth_policy: AuthPolicy | None = None,
         write_policy: AuthPolicy | None = None,
         write_grants: tuple[WriteGrant, ...] | None = None,
+        inbox_policy: AuthPolicy | None = None,
+        inbox_grants: tuple[WriteGrant, ...] | None = None,
         store: Store | None = None,
     ) -> None:
         self.catalog = CatalogStore(catalog_path)
@@ -544,6 +588,15 @@ class KnowledgeApi:
             if write_policy is not None
             else write_grants_from_env()
         )
+        # Inbox writers (knowledge:inbox) are a separate key list. Unset or invalid is None, so
+        # the inbox answers 503 and never falls back to the development token.
+        self.inbox_grants: tuple[WriteGrant, ...] | None = (
+            inbox_grants
+            if inbox_grants is not None
+            else (WriteGrant(inbox_policy, None),)
+            if inbox_policy is not None
+            else inbox_grants_from_env()
+        )
         configured_origins = os.environ.get(
             "KNOWLEDGE_API_CORS_ORIGINS", "http://localhost:3300,http://localhost:3000"
         )
@@ -569,20 +622,45 @@ class KnowledgeApi:
     ) -> None:
         """A knowledge:write token signed by a writer key; with ``space``, one it may write."""
         grants = self.write_grants
+        if (
+            not grants
+            and grants is not None
+            and self.environment == "development"
+            and not self.auth_policy.configured
+        ):
+            # Local fixture without JWT configuration: the static development token.
+            self._check_read_auth(headers)
+            return
+        self._check_grant_auth(
+            grants,
+            headers,
+            space,
+            unset_code="writes_disabled",
+            unset_message="Scoped write authorization is not configured",
+        )
+
+    def _check_inbox_auth(self, headers: Mapping[str, str]) -> None:
+        """A knowledge:inbox token signed by an inbox key; the inbox writes one fixed space."""
+        self._check_grant_auth(
+            self.inbox_grants,
+            headers,
+            INBOX_SPACE,
+            unset_code="inbox_disabled",
+            unset_message="Scoped inbox authorization is not configured",
+        )
+
+    @staticmethod
+    def _check_grant_auth(
+        grants: tuple[WriteGrant, ...] | None,
+        headers: Mapping[str, str],
+        space: str | None,
+        *,
+        unset_code: str,
+        unset_message: str,
+    ) -> None:
         if not grants:
-            if (
-                grants is not None
-                and self.environment == "development"
-                and not self.auth_policy.configured
-            ):
-                # Local fixture without JWT configuration: the static development token.
-                self._check_read_auth(headers)
-                return
-            raise ApiError(
-                503,
-                "Scoped write authorization is not configured",
-                code="writes_disabled",
-            )
+            # No key, or an invalid key list: fail closed, never a fallback.
+            raise ApiError(503, unset_message, code=unset_code)
         unauthorized: AuthError | None = None
         for grant in grants:
             try:
@@ -1031,6 +1109,100 @@ class KnowledgeApi:
             },
         )
 
+    @staticmethod
+    def _inbox_body(body: bytes | None) -> dict[str, Any]:
+        """Validate an inbox note: unknown fields, sizes and the tag rules are refused."""
+        try:
+            payload = json.loads(body or b"")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ApiError(400, "body must be JSON", code="invalid_json") from None
+        invalid = ApiError(
+            400, "body does not match the inbox contract", code="invalid_body"
+        )
+        if not isinstance(payload, dict) or set(payload) - INBOX_FIELDS:
+            raise invalid
+        if not {"source", "title", "content"} <= set(payload):
+            raise invalid
+        source, title, content = payload["source"], payload["title"], payload["content"]
+        if not isinstance(source, str) or source not in INBOX_SOURCES:
+            raise invalid
+        if (
+            not isinstance(title, str)
+            or not 0 < len(title) <= INBOX_MAX_TITLE
+            or not title.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in title)
+        ):
+            raise invalid
+        if not isinstance(content, str):
+            raise invalid
+        try:
+            content_bytes = content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise invalid from None
+        if not 0 < len(content_bytes) <= INBOX_MAX_CONTENT_BYTES:
+            raise invalid
+        tags: list[str] = []
+        raw_tags = payload.get("tags", [])
+        if not isinstance(raw_tags, list) or len(raw_tags) > INBOX_MAX_TAGS:
+            raise invalid
+        for tag in raw_tags:
+            if (
+                not isinstance(tag, str)
+                or not 0 < len(tag) <= INBOX_MAX_TAG
+                or not INBOX_TAG_RE.fullmatch(tag)
+            ):
+                raise invalid
+            if tag not in tags:
+                tags.append(tag)
+        return {
+            "source": source,
+            "title": title,
+            "content": content_bytes,
+            "tags": tags,
+        }
+
+    def _inbox(
+        self,
+        method: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+    ) -> Response:
+        """POST /api/v1/store/inbox: create one private note; the server picks the path."""
+        self._check_inbox_auth(headers)
+        if method != "POST":
+            raise ApiError(405, "method not allowed", code="method_not_allowed")
+        if self.store is None:
+            raise ApiError(
+                503, "document store is not configured", code="store_unavailable"
+            )
+        note = self._inbox_body(body)
+        # The path is built only from the validated source and the clock and random bytes,
+        # never from the caller. Create-only (if_version 0): a repeat is a 409, never an overwrite.
+        now = datetime.now(UTC).replace(microsecond=0)
+        path = (
+            f"inbox/{note['source']}/{now:%Y-%m-%d}/{now:%H%M%S}-"
+            f"{secrets.token_hex(4)}.md"
+        )
+        document = inbox_document(
+            title=note["title"],
+            source=note["source"],
+            tags=note["tags"],
+            received_at=now.isoformat().replace("+00:00", "Z"),
+            content=note["content"],
+        )
+        result = self.store.put(
+            INBOX_SPACE,
+            path,
+            document,
+            media_type="text/markdown",
+            visibility="private",
+            if_version=0,
+        )
+        return Response(
+            201,
+            {"space": INBOX_SPACE, "path": path, "version": result.meta.version},
+        )
+
     def preauthorize(
         self, method: str, target: str, headers: Mapping[str, str]
     ) -> Response | None:
@@ -1040,7 +1212,10 @@ class KnowledgeApi:
         if not path.startswith(("/api/v1/store/", "/api/v1/knowledge")):
             return None
         try:
-            if path.startswith("/api/v1/store/") and method in {"PUT", "DELETE"}:
+            if path == STORE_INBOX:
+                # Only a knowledge:inbox token passes here; no read or write token reaches the body.
+                self._check_inbox_auth(request_headers)
+            elif path.startswith("/api/v1/store/") and method in {"PUT", "DELETE"}:
                 space = parse_qs(urlsplit(target).query).get("space", [])
                 # A writer bound to other spaces is refused before its body is read.
                 self._check_write_auth(
@@ -1085,6 +1260,8 @@ class KnowledgeApi:
                         "timestamp": utc_now(),
                     },
                 )
+            if path == STORE_INBOX:
+                return self._inbox(method, request_headers, body)
             if path.startswith("/api/v1/store/"):
                 # Keep blank values: `if_version=` must be refused, not read as absent.
                 store_query = parse_qs(parsed.query, keep_blank_values=True)
@@ -1165,7 +1342,10 @@ class KnowledgeRequestHandler(BaseHTTPRequestHandler):
             )
             # Only a store PUT has a body; every other route is answered without reading one.
             target = urlsplit(self.path).path.rstrip("/")
-            if refusal is None and self.command == "PUT" and target == STORE_DOCUMENT:
+            reads_body = (self.command == "PUT" and target == STORE_DOCUMENT) or (
+                self.command == "POST" and target == STORE_INBOX
+            )
+            if refusal is None and reads_body:
                 body, refusal = self._read_body()
             if refusal is not None:
                 self.close_connection = True
