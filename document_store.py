@@ -1034,6 +1034,7 @@ class PostgresStore(_Spaces):
             conn.execute(SCHEMA_SQL.format(schema=self.schema))
             conn.execute(OUTBOX_SQL.format(schema=self.schema))
             if search:
+                # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- SEARCH_SCHEMA_SQL is a module constant and the schema is validated in __init__; no values
                 conn.execute(SEARCH_SCHEMA_SQL.format(schema=self.schema))
 
     def drop_schema(self) -> None:
@@ -1152,6 +1153,7 @@ class PostgresStore(_Spaces):
     ) -> int:
         """Replace one document's chunks with those of ``version`` (embeddings start empty)."""
         rows = index_rows(path, media_type, content)
+        # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- the table comes from the schema validated in __init__; every value is a bound %s parameter
         conn.execute(
             f"DELETE FROM {self._chunks} WHERE space = %s AND path = %s", (space, path)
         )
@@ -1186,6 +1188,7 @@ class PostgresStore(_Spaces):
 
     def _drop_index(self, conn: Any, space: str, path: str) -> None:
         for table in (self._chunks, self._state):
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- both tables come from the schema validated in __init__; every value is a bound %s parameter
             conn.execute(
                 f"DELETE FROM {table} WHERE space = %s AND path = %s", (space, path)
             )
@@ -1270,6 +1273,7 @@ class PostgresStore(_Spaces):
                 vector = [((str(r[0]), int(r[1])), float(r[2])) for r in found]
             best = si.best_per_document(si.fuse(keyword, vector), limit)
             if best:
+                # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- LIVE_CHUNKS is a module constant on the validated schema; every value is a bound %s parameter
                 found = conn.execute(
                     "SELECT c.path, c.seq, c.version, c.title, c.heading, c.body FROM "
                     + self._sql(LIVE_CHUNKS)
@@ -1298,6 +1302,7 @@ class PostgresStore(_Spaces):
             check_model(model)
         with self.pool.connection() as conn:
             self._require_index(conn)
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- LIVE_CHUNKS is a module constant and the tables come from the schema validated in __init__; every value is a bound parameter
             row = conn.execute(
                 f"SELECT (SELECT count(*) FROM {self._documents} WHERE space = %(space)s),"
                 f" (SELECT count(*) FROM {self._state} s JOIN {self._documents} d"
@@ -1341,6 +1346,7 @@ class PostgresStore(_Spaces):
                         " WHERE d.space = x.space AND d.path = x.path)",
                         (space,),
                     )
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- the tables come from the schema validated in __init__ and `stale` is built from constants; every value is a bound parameter
             found = conn.execute(
                 f"SELECT d.path FROM {self._documents} d WHERE d.space = %(space)s"
                 ' AND d.path COLLATE "C" > %(after)s'
@@ -1379,6 +1385,7 @@ class PostgresStore(_Spaces):
         check_batch(limit, MAX_EMBED_BATCH)
         with self.pool.connection() as conn:
             self._require_index(conn)
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- LIVE_CHUNKS is a module constant on the validated schema; every value is a bound %s parameter
             rows = conn.execute(
                 "SELECT c.path, c.version, c.seq, c.title, c.heading, c.body FROM "
                 + self._sql(LIVE_CHUNKS)
