@@ -51,6 +51,31 @@ services). The catalog routes above are unchanged; the store has its own routes:
 | `GET /api/v1/store/history?space=&path=` | `knowledge:read` | every version, deletes included |
 | `PUT /api/v1/store/document?space=&path=` | `knowledge:write` | JSON `{content \| content_base64, media_type?, visibility?, if_version?}` |
 | `DELETE /api/v1/store/document?space=&path=[&if_version=]` | `knowledge:write` | delete; history is kept |
+| `POST /api/v1/store/inbox` | `knowledge:inbox` | append-only private note from an outside AI; the server picks the path (see [Inbox](#inbox-append-only-notes)) |
+
+### Inbox (append-only notes)
+
+`POST /api/v1/store/inbox` is the only write an outside AI gets (a ChatGPT Action, an MCP client). It can
+create a note and nothing else: no update, overwrite, delete or read. The body is JSON:
+
+```json
+{"source": "chatgpt", "title": "Idea", "content": "# Note\n\ntext", "tags": ["ai-idea"]}
+```
+
+- `source` is one of `chatgpt`, `claude`, `codex`, `other`. `title` is 1–200 characters, no control
+  characters. `content` is 1 byte to 64 KiB of UTF-8, stored verbatim. `tags` is optional: at most 10
+  lower-case slugs (`a-z`, `0-9`, single hyphens), each at most 40 characters. Unknown fields are refused.
+- The server sets the target, never the caller: space `knowledge-base`, path
+  `inbox/<source>/<YYYY-MM-DD>/<HHMMSS>-<8 random hex>.md` (UTC), `if_version: 0` (create only; a repeat is
+  `409 version_conflict`), visibility `private`, media type `text/markdown`.
+- The stored file is YAML frontmatter (`title`, `source`, `tags`, `received_at` in UTC, `status: inbox`;
+  the title is a JSON-quoted string, so it cannot add keys) and then the caller's content.
+- Response `201`: `{"space", "path", "version"}` only. Refusals use the service's fixed error shapes:
+  `401` no or wrong token, `403 forbidden` a token with another scope or a key not allowed the space,
+  `400 invalid_json` / `invalid_body`, `405`, `413`, `503 inbox_disabled` (no inbox key),
+  `503 store_unavailable`.
+- Only a `knowledge:inbox` token signed by a key in `KNOWLEDGE_API_AUTH_INBOX_KEYS` passes. A read or
+  write key gets no inbox access, and an inbox token is refused on every other route.
 
 - Every write adds a version; nothing is overwritten in place. `if_version: 0` creates only,
   `if_version: N` updates only version N (else 409 `version_conflict`). An identical write is a no-op.
@@ -191,7 +216,11 @@ Optional `KNOWLEDGE_API_AUTH_EXTRA_PUBLIC_KEY` adds one more trusted PEM RSA key
 Tokens signed by it pass exactly the same issuer, audience, subject, tenant,
 scope and time checks. An invalid extra key fails closed (`/ready` 503).
 
-These read keys never sign writes. `KNOWLEDGE_API_AUTH_WRITE_KEYS` lists the writer keys,
+These read keys never sign writes. `KNOWLEDGE_API_AUTH_INBOX_KEYS` lists the inbox keys (the same
+`spaces=` + PEM block format; the inbox writes only `knowledge-base`, so the block must allow it). A
+`knowledge:inbox` token passes only when one of these keys signed it; unset or invalid, the inbox answers
+`503 inbox_disabled` (no fallback). Listing a key here does not make it a read or write key.
+`KNOWLEDGE_API_AUTH_WRITE_KEYS` lists the writer keys,
 each as a `spaces=` line (comma-separated store spaces, or `*` for every configured space)
 followed by that writer's PEM public key, for example `spaces=*` + the MCP key and
 `spaces=architecture-docs` + the architecture-docs mirror key. A `knowledge:write` token
