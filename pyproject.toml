@@ -14,11 +14,14 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["server", "_sentry", "knowledge_mcp", "document_store", "outbox", "gateway", "gateway_http"]
+py-modules = ["server", "_sentry", "knowledge_mcp", "document_store", "search_index", "embedder", "outbox", "gateway", "gateway_http"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.3,<3", "httpx>=0.27,<1"]  # knowledge-mcp (knowledge_mcp.py); not needed by the API image
 relay = ["confluent-kafka>=2.16,<3"]  # scripts/relay_outbox.py (SPEC-003); not needed by the API image
+# embedder.py (SPEC-004): the local embedding model for the MCP and scripts/store_index.py;
+# not needed by the API image, which never embeds.
+embed = ["onnxruntime>=1.20,<2", "tokenizers>=0.20,<1", "huggingface-hub>=0.26,<2", "numpy>=1.26,<3"]
 dev = [
     "pytest>=8",
     "pytest-cov>=7",
@@ -43,7 +46,7 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 [tool.coverage.run]
-source = ["server", "_sentry", "knowledge_mcp", "document_store", "scripts"]
+source = ["server", "_sentry", "knowledge_mcp", "document_store", "search_index", "scripts"]
 
 [tool.ruff]
 target-version = "py311"
@@ -62,7 +65,7 @@ ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["server.py", "_sentry.py", "knowledge_mcp.py", "document_store.py", "outbox.py", "scripts", "tests"]
+files = ["server.py", "_sentry.py", "knowledge_mcp.py", "document_store.py", "search_index.py", "embedder.py", "outbox.py", "scripts", "tests"]
 # CI runs `mypy .`. Not checked here: the vendored copy (and its in-tree build), maintained in
 # platform-auth-sdk.
 exclude = ["^vendor/", "(^|/)build/"]
@@ -76,7 +79,7 @@ warn_unused_ignores = true
 # Service code: mypy --strict (the global-only strict flags are set above). tests/ stays gradual:
 # its fixtures and test functions are unannotated, so mypy checks only their call sites.
 [[tool.mypy.overrides]]
-module = ["server", "_sentry", "knowledge_mcp", "document_store", "outbox", "validate_catalog"]
+module = ["server", "_sentry", "knowledge_mcp", "document_store", "search_index", "embedder", "outbox", "validate_catalog"]
 check_untyped_defs = true
 disallow_any_generics = true
 disallow_subclassing_any = true
@@ -91,6 +94,12 @@ warn_return_any = true
 [[tool.mypy.overrides]]
 module = ["service_auth"]
 follow_imports = "silent"
+
+# embedder.py's model libraries (the embed extra) ship no usable type information.
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "tokenizers", "tokenizers.*", "huggingface_hub"]
+ignore_missing_imports = true
+follow_imports = "skip"
 
 # gateway.py is byte-identical to the cellkit cells, where install() wires FastAPI; this service uses
 # only its stdlib functions (gateway_http.py), so FastAPI is not installed here.

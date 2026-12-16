@@ -108,6 +108,40 @@ once it was written again. Paths the store refuses (`notes//a.md`, `.env`) are r
 form shows invisible, right-to-left and private-use characters as fixed-width `\uXXXX` / `\UXXXXXXXX` escapes. Tests run the store contract against an in-memory store and a
 real Postgres (embedded `pgserver`, or `KNOWLEDGE_STORE_TEST_DATABASE_URL`).
 
+## Search by meaning and keyword (SPEC-004)
+
+Ask a question in Thai or English and get the documents that answer it. The index lives in the
+store's own Postgres (pgvector); keyword terms are made by the service on every write, and
+vectors are made on the caller's side by a free local model, so the API image carries no model
+and there is no paid service. Design and reasons: [specs/004-semantic-search/spec.md](specs/004-semantic-search/spec.md).
+
+| Route | Scope | Purpose |
+|---|---|---|
+| `POST /api/v1/store/search?space=` | `knowledge:read` | JSON `{q, limit?, prefix?, embedding?, model?}` → `results` with `path`, `title`, `heading`, `passage`, `score`, `matched`; `mode` is `hybrid` or `keyword` |
+| `GET /api/v1/store/index?space=[&model=]` | `knowledge:read` | index counts |
+| `GET /api/v1/store/index/pending?space=&model=&limit=` | `knowledge:read` | chunks with no vector from that model |
+| `PUT /api/v1/store/index/documents?space=&after=&limit=&rebuild=` | `knowledge:write` | chunk documents that are not chunked yet (all with `rebuild=1`) |
+| `PUT /api/v1/store/index/embeddings?space=` | `knowledge:write` | store vectors `{model, items: [{path, version, seq, embedding}]}` |
+
+- The MCP tool is `knowledge.store.search` (read-only). It embeds the question locally when the
+  `embed` extra and the model are on the machine, else it searches by keyword only.
+- A write or delete updates the keyword index in the same transaction (a failure there never
+  fails the write; `KNOWLEDGE_STORE_INDEX_ON_WRITE=0` turns it off). Vectors follow at the next
+  indexer run. Until the migration has run, search answers 503 `search_unavailable`.
+- Build and refresh the index from the owner's machine (safe to run again or interrupt):
+
+```bash
+uv sync --frozen --all-extras                                       # the embed extra: onnxruntime, tokenizers
+uv run python scripts/store_index.py run --space knowledge-base     # what changed; first run downloads the model (about 470 MB)
+uv run python scripts/store_index.py status --space knowledge-base
+uv run python scripts/store_index.py rebuild --space knowledge-base # everything, from scratch
+uv run python scripts/store_index.py search "สำรองข้อมูลไว้ที่ไหน"
+```
+
+- The model is `intfloat/multilingual-e5-small` at a pinned revision (`embedder.py`;
+  `KNOWLEDGE_EMBED_MODEL` picks another entry of `embedder.MODELS`). Its name is stored with
+  each vector; after a change of model, run `rebuild`.
+
 ## Boundary and authentication
 
 - `GET /health` is public liveness, not catalog readiness.
@@ -225,7 +259,7 @@ injection is used at runtime.
 
 ## MCP server (`knowledge-mcp`)
 
-`knowledge_mcp.py` is this service's MCP server (stdio). It is read-only: `knowledge.search` (text, root area, type, status, tag; paged) and `knowledge.document.get` (one document's metadata and neighbours). Every tool is one HTTP call to the
+`knowledge_mcp.py` is this service's MCP server (stdio). It is read-only: `knowledge.search` (text, root area, type, status, tag; paged) and `knowledge.document.get` (one document's metadata and neighbours). `knowledge.store.search` (SPEC-004) searches inside the stored documents by meaning and keyword. Every tool is one HTTP call to the
 deployed or local API; there is no file or database access, no tool takes an identity argument (actor, workspace,
 tenant, token, ...), unknown arguments are rejected before any HTTP call, and errors are a fixed message from the HTTP
 status (for example `403: forbidden`), never upstream text.
