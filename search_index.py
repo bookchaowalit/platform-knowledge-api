@@ -291,7 +291,24 @@ def keyword_rank(
     ranked = sorted(
         (item for item in scored if item[1] > 0), key=lambda i: (-i[1], i[0])
     )
-    return strong_matches(ranked[:limit], sum(weights.values()))
+    return strong_matches(top_documents(ranked, limit), sum(weights.values()))
+
+
+def top_documents(
+    ranked: Sequence[tuple[Key, float]], limit: int
+) -> list[tuple[Key, float]]:
+    """Every chunk of the first ``limit`` documents of a ranked list, order kept.
+    Cutting at a number of chunks would let one long document push every other match out."""
+    seen: set[str] = set()
+    result: list[tuple[Key, float]] = []
+    for item in ranked:
+        path = item[0][0]
+        if path not in seen:
+            if len(seen) >= limit:
+                continue
+            seen.add(path)
+        result.append(item)
+    return result
 
 
 def strong_matches(

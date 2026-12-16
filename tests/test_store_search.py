@@ -323,3 +323,39 @@ def test_an_index_failure_never_fails_the_write(database_url: str) -> None:
     finally:
         pg.drop_schema()
         pg.close()
+
+
+def test_one_long_document_does_not_hide_the_other_matches(store: Store) -> None:
+    """The candidate cut-off counts documents, not chunks."""
+    long_text = "\n\n".join(
+        f"zebra part {n} " + "filler words here " * 45 for n in range(si.CANDIDATES + 5)
+    )
+    write(store, {"a/long.md": long_text, "b/short.md": "# Short\n\nzebra\n"})
+    assert store.index_status(SPACE).chunks > si.CANDIDATES + 1
+    assert sorted(paths(store, "zebra")) == ["a/long.md", "b/short.md"]
+    embed_all(store)
+    found = paths(store, "stripes", embedding=toy_vector("backup"), model=TOY_MODEL)
+    assert sorted(found) == ["a/long.md", "b/short.md"]
+
+
+def test_a_document_with_a_nul_byte_is_indexed_without_it(store: Store) -> None:
+    """Postgres text cannot hold NUL: such a document must not block the indexer."""
+    store.index_on_write = False  # type: ignore[attr-defined]
+    docs = {"notes/nul.md": "# Nul\n\nquokka\x00 facts\n", "notes/z.md": "wombat"}
+    write(store, docs)
+    assert store.index_documents(SPACE) == (2, None)
+    assert paths(store, "quokka") == ["notes/nul.md"]
+    assert paths(store, "wombat") == ["notes/z.md"]
+    assert "\x00" not in store.search(SPACE, "quokka").hits[0].passage
+
+
+def test_a_chunk_left_from_an_old_version_takes_no_embedding(store: Store) -> None:
+    """AC-05 when the write did not re-chunk (inline indexing off or failed)."""
+    write(store, {"notes/a.md": "# A\n\nfirst text about invoices\n"})
+    (chunk,) = store.index_pending(SPACE, TOY_MODEL)
+    store.index_on_write = False  # type: ignore[attr-defined]
+    store.put(SPACE, "notes/a.md", b"# A\n\nsecond text about holidays\n")
+    stale = ChunkEmbedding(
+        chunk.path, chunk.version, chunk.seq, tuple(toy_vector(chunk.text))
+    )
+    assert store.index_embed(SPACE, TOY_MODEL, [stale]) == 0

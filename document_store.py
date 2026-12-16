@@ -424,7 +424,8 @@ def index_rows(path: str, media_type: str, content: bytes) -> list[IndexRow]:
     if not si.indexable(media_type):
         return []
     try:
-        text = content.decode("utf-8")
+        # Postgres text cannot hold NUL: such a document is indexed without it.
+        text = content.decode("utf-8").replace("\x00", "")
     except UnicodeDecodeError:
         return []
     title = si.title_of(path, text)
@@ -731,7 +732,9 @@ class MemoryStore(_Spaces):
                     for path, _, chunk in embedded
                     if path.startswith(prefix)
                 ]
-                vector = sorted(scored, key=lambda i: (-i[1], i[0]))[: si.CANDIDATES]
+                vector = si.top_documents(
+                    sorted(scored, key=lambda i: (-i[1], i[0])), si.CANDIDATES
+                )
             rows = {
                 (path, chunk.row.seq): (
                     version,
@@ -946,6 +949,14 @@ LIVE_CHUNKS = (
     "{chunks} c JOIN {documents} d"
     " ON d.space = c.space AND d.path = c.path AND d.version = c.version"
 )
+# Every chunk of the best %(limit)s documents (a document ranks by its best chunk):
+# cutting at a number of chunks would let one long document push every other match out.
+TOP_DOCUMENTS = (
+    ", ranked AS (SELECT path, seq, score,"
+    " {top} OVER (PARTITION BY path) AS top FROM scored),"
+    " placed AS (SELECT path, seq, score,"
+    ' dense_rank() OVER (ORDER BY {order}, path COLLATE "C") AS place FROM ranked)'
+)
 KEYWORD_SQL = (
     "WITH q AS (SELECT unnest(%(ids)s::integer[]) AS tok),"
     " total AS (SELECT count(*)::float8 AS n FROM "
@@ -955,22 +966,28 @@ KEYWORD_SQL = (
     " ON c.tokens @> ARRAY[q.tok] WHERE c.space = %(space)s GROUP BY q.tok),"
     " live AS (SELECT c.path, c.seq, c.tokens FROM " + LIVE_CHUNKS + ""
     " WHERE c.space = %(space)s AND starts_with(c.path, %(prefix)s)"
-    " AND c.tokens && %(ids)s::integer[])"
-    " SELECT live.path, live.seq,"
-    " sum(ln(1 + (total.n - df.n + 0.5) / (df.n + 0.5)))::float8 AS score,"
+    " AND c.tokens && %(ids)s::integer[]),"
+    " scored AS (SELECT live.path, live.seq,"
+    " sum(ln(1 + (total.n - df.n + 0.5) / (df.n + 0.5)))::float8 AS score"
+    " FROM live JOIN df ON live.tokens @> ARRAY[df.tok] CROSS JOIN total"
+    " GROUP BY live.path, live.seq)"
+    + TOP_DOCUMENTS.format(top="max(score)", order="top DESC")
+    + " SELECT path, seq, score,"
     " (SELECT sum(ln(1 + (total.n - coalesce(df.n, 0) + 0.5) / (coalesce(df.n, 0) + 0.5)))"
     " FROM q LEFT JOIN df USING (tok) CROSS JOIN total)::float8 AS possible"
-    " FROM live JOIN df ON live.tokens @> ARRAY[df.tok] CROSS JOIN total"
-    " GROUP BY live.path, live.seq"
-    ' ORDER BY score DESC, live.path COLLATE "C", live.seq LIMIT %(limit)s'
+    " FROM placed WHERE place <= %(limit)s"
+    ' ORDER BY score DESC, path COLLATE "C", seq'
 )
 VECTOR_SQL = (
-    "SELECT c.path, c.seq, (1 - (c.embedding <=> %(vector)s::vector))::float8 AS similarity"
+    "WITH scored AS (SELECT c.path, c.seq,"
+    " c.embedding <=> %(vector)s::vector AS score"
     " FROM " + LIVE_CHUNKS + " WHERE c.space = %(space)s"
     " AND starts_with(c.path, %(prefix)s) AND c.model = %(model)s"
-    " AND c.embedding IS NOT NULL"
-    ' ORDER BY c.embedding <=> %(vector)s::vector, c.path COLLATE "C", c.seq'
-    " LIMIT %(limit)s"
+    " AND c.embedding IS NOT NULL)"
+    + TOP_DOCUMENTS.format(top="min(score)", order="top")
+    + " SELECT path, seq, (1 - score)::float8 AS similarity"
+    " FROM placed WHERE place <= %(limit)s"
+    ' ORDER BY score, path COLLATE "C", seq'
 )
 
 META_COLUMNS = "path, sha256, size, media_type, visibility, version, updated_at"
@@ -1239,6 +1256,9 @@ class PostgresStore(_Spaces):
         vector: list[tuple[si.Key, float]] = []
         rows: dict[si.Key, tuple[int, str, str, str]] = {}
         with self.pool.connection() as conn:
+            # One snapshot for ranking and reading the passages: a concurrent edit
+            # cannot pair a new version's chunk with the old version's score.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             self._require_index(conn)
             if ids:
                 # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- KEYWORD_SQL is a module constant on the validated schema; every value is a bound parameter
@@ -1414,14 +1434,25 @@ class PostgresStore(_Spaces):
         checked = check_embeddings(items)
         with self.pool.connection() as conn, conn.transaction():
             self._require_index(conn)
+            # One writer per space and model: two first uploads cannot both find no
+            # vectors yet and store different sizes.
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"{self.schema}:{space}:embedding-model:{model}",),
+            )
             known = self._model_dimensions(conn, space, model)
             if known is not None and known != len(checked[0].embedding):
                 raise wrong_dimensions()
             updated = 0
             for item in checked:
                 cursor = conn.execute(
-                    f"UPDATE {self._chunks} SET model = %s, embedding = %s::vector"
-                    " WHERE space = %s AND path = %s AND seq = %s AND version = %s",
+                    f"UPDATE {self._chunks} c SET model = %s, embedding = %s::vector"
+                    " WHERE c.space = %s AND c.path = %s AND c.seq = %s"
+                    " AND c.version = %s"
+                    # Only a chunk of the document's current version (AC-05).
+                    f" AND EXISTS (SELECT 1 FROM {self._documents} d"
+                    " WHERE d.space = c.space AND d.path = c.path"
+                    " AND d.version = c.version)",
                     (
                         model,
                         si.vector_literal(item.embedding),
