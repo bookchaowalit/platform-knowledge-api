@@ -308,7 +308,10 @@ def test_keys_are_hidden_everywhere(tmp_path: Path) -> None:
     "text",
     [
         "Bearer abcdefgh12345678",
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIz",
+        # A made-up JWT, joined here so no scanner reads it as a real one.
+        ".".join(
+            ("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "c2lnbmF0dXJlMTIz")
+        ),
         "ghp_" + "0123456789abcdefghij0123456789abcdef",
         "https://x.test/cb?code=abc123&state=ok",
         "รหัสผ่าน: mysecretpass",
