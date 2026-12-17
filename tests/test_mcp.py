@@ -495,8 +495,8 @@ def test_store_tools_call_the_api_with_their_own_scope():
 def test_main_is_read_only_unless_writes_are_opted_in(monkeypatch):
     seen: dict[str, object] = {}
 
-    def fake_build(client, token, *, read_only, write_token=None):
-        seen.update(read_only=read_only, write_token=write_token)
+    def fake_build(client, token, *, read_only, write_token=None, deletes=True):
+        seen.update(read_only=read_only, write_token=write_token, deletes=deletes)
 
         class Box:
             class server:
@@ -516,6 +516,10 @@ def test_main_is_read_only_unless_writes_are_opted_in(monkeypatch):
     mod.main()
     assert seen["read_only"] is False
     assert callable(seen["write_token"])
+    assert seen["deletes"] is True
+    monkeypatch.setenv("KNOWLEDGE_MCP_DELETE", "0")
+    mod.main()
+    assert (seen["read_only"], seen["deletes"]) == (False, False)
 
 
 def test_write_tokens_are_minted_with_the_write_scope(env, keys):
@@ -530,3 +534,17 @@ def test_write_tokens_are_minted_with_the_write_scope(env, keys):
         read.authenticate({"authorization": f"Bearer {token}"})
     with pytest.raises(mod.ConfigError):
         mod.mint(env, scope="admin:all")
+
+
+def test_deletes_off_keeps_put_and_drops_delete():
+    srv = build_server(
+        Fake().client(), lambda: "tok-123", read_only=False, deletes=False
+    ).server
+    assert names(srv) == READS | (WRITES - {"knowledge.store.delete"})
+    assert "knowledge.store.delete" not in srv.confirm
+    with pytest.raises(ToolError):
+        call(
+            srv,
+            "knowledge.store.delete",
+            {"space": "knowledge-base", "path": "a.md", "if_version": 1},
+        )
