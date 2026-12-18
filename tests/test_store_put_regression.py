@@ -74,8 +74,13 @@ def test_write_status_names_invalid_and_development_setups(
     for name in ("ISSUER", "PUBLIC_KEY", "EXTRA_PUBLIC_KEY", "SUBJECTS"):
         monkeypatch.delenv(f"KNOWLEDGE_API_AUTH_{name}", raising=False)
     assert (
-        KnowledgeApi(catalog, token="", environment="development").write_status()
+        KnowledgeApi(catalog, token="local", environment="development").write_status()
         == "development token"
+    )
+    # No token at all: writes need no credentials, and the log must say so.
+    assert (
+        KnowledgeApi(catalog, token="", environment="development").write_status()
+        == "open, no credentials (development without KNOWLEDGE_API_TOKEN)"
     )
 
 
@@ -144,13 +149,16 @@ def test_a_put_succeeds_while_the_first_overlay_refresh_runs(
     for index in range(30):
         postgres.put(SPACE, f"notes/{index:02}.md", f"# Note {index}\n".encode())
     started, release = threading.Event(), threading.Event()
+    timed_out: list[str] = []
     real_get = postgres.get
 
     def slow_get(space: str, path: str, *, version: int | None = None) -> Document:
         # Hold a pooled connection the way a long read would.
         with postgres.pool.connection():
             started.set()
-            release.wait(10)
+            if not release.wait(10):
+                # The PUT did not finish while this connection was held.
+                timed_out.append(path)
         return real_get(space, path, version=version)
 
     postgres.get = slow_get  # type: ignore[method-assign]
@@ -165,6 +173,8 @@ def test_a_put_succeeds_while_the_first_overlay_refresh_runs(
         "PUT", DOC, body=json.dumps({"content": "# New\n", "if_version": 0}).encode()
     )
     assert created.status == 201, created.payload
+    # The PUT finished while the refresh still held its connection, not after a timeout.
+    assert not timed_out
     release.set()
     assert api.overlay._thread is not None
     api.overlay._thread.join(30)

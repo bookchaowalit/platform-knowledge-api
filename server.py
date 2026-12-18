@@ -639,7 +639,9 @@ class KnowledgeApi:
             return "disabled (KNOWLEDGE_API_AUTH_WRITE_KEYS is invalid)"
         if not self.write_grants:
             if self.environment == "development" and not self.auth_policy.configured:
-                return "development token"
+                if self.token:
+                    return "development token"
+                return "open, no credentials (development without KNOWLEDGE_API_TOKEN)"
             return "disabled (KNOWLEDGE_API_AUTH_WRITE_KEYS is not set)"
         return f"enabled ({len(self.write_grants)} writer key(s))"
 
