@@ -212,6 +212,8 @@ passes only when one of these keys signed it and the request's `space` is one it
 `503 writes_disabled` (reads are unaffected); only a local development fixture without JWT
 configuration still writes with its static token.
 
+At startup the service prints `store writes: enabled (N writer key(s))` or why writes are disabled, and `GET /ready/store` answers 503 without writer keys. Check both after a deploy: on 2026-12-18 the first image built since 2026-11-04 shipped this rule to a service without `KNOWLEDGE_API_AUTH_WRITE_KEYS`, and every PUT answered `503 writes_disabled` while `/ready` stayed 200.
+
 Reads require an RS256 JWT: `iss` matches that origin, `aud=knowledge-api`,
 `sub` is allowed, `tenant_id=owner`, `scope=knowledge:read`, and
 `iat`, `nbf`, `exp`, `jti` are required. Lifetime is at most 120 seconds
