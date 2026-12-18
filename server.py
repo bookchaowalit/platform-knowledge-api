@@ -633,6 +633,16 @@ class KnowledgeApi:
         except AuthError as exc:
             raise ApiError(exc.status, exc.message, code=exc.code) from None
 
+    def write_status(self) -> str:
+        """One line for the startup log: whether store writes can be authorized at all."""
+        if self.write_grants is None:
+            return "disabled (KNOWLEDGE_API_AUTH_WRITE_KEYS is invalid)"
+        if not self.write_grants:
+            if self.environment == "development" and not self.auth_policy.configured:
+                return "development token"
+            return "disabled (KNOWLEDGE_API_AUTH_WRITE_KEYS is not set)"
+        return f"enabled ({len(self.write_grants)} writer key(s))"
+
     def _check_write_auth(
         self, headers: Mapping[str, str], space: str | None = None
     ) -> None:
@@ -1243,7 +1253,14 @@ class KnowledgeApi:
             return Response(
                 exc.status, {"error": {"code": exc.code, "message": exc.message}}
             )
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            # The type only: a message can carry a path or a value.
+            logging.getLogger("knowledge-api").warning(
+                "%s %s answered 503 catalog_unavailable (%s)",
+                method,
+                path,
+                type(exc).__name__,
+            )
             return Response(
                 503,
                 {
@@ -1429,6 +1446,8 @@ def main() -> None:
     KnowledgeRequestHandler.gateway = gateway.GatewayCheck.from_env("knowledge")
     server = ThreadingHTTPServer((args.host, args.port), KnowledgeRequestHandler)
     print(f"{SERVICE_NAME} running on http://{args.host}:{args.port}", flush=True)
+    # A deploy without writer keys answers every store write 503 writes_disabled: say so.
+    print(f"store writes: {KnowledgeRequestHandler.api.write_status()}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
