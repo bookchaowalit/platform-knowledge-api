@@ -2,8 +2,10 @@
 """Read-only metadata API for the Solo Empire Knowledge Atlas.
 
 The catalog is the safe projection for this service.  Markdown remains the
-durable source for humans and AI agents; this API never reads or returns a
-document body, private database row, or credential.
+durable source for humans and AI agents; the catalog routes never return a
+document body, private database row, or credential.  Store-owned spaces are
+merged over the generated catalog (catalog_overlay.py), which reads their
+Markdown only to derive the same metadata.
 
 Run locally from the repository root with::
 
@@ -20,6 +22,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -40,6 +43,12 @@ from service_auth import AuthError, AuthPolicy, check_read_auth, is_loopback, re
 import gateway
 import gateway_http
 from _sentry import capture, init_sentry
+from catalog_overlay import (
+    MAX_RECORDS,
+    STORE_CATALOG_PREFIXES,
+    StoreCatalogOverlay,
+    merge_sources,
+)
 from document_store import PostgresStore, Store, StoreError
 
 # The gateway's knowledge route carries up to 16 MiB (routes.json limits), as does this API.
@@ -62,6 +71,8 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 # Probe requests share one bounded wait and reuse a recent result.
 STORE_PROBE_WAIT = 1.0
 STORE_PROBE_TTL = 5.0
+# The catalog merges the live store over the generated snapshot (catalog_overlay.py).
+CATALOG_STORE_REFRESH_SECONDS = 60.0
 WRITE_FIELDS = frozenset(
     {"content", "content_base64", "media_type", "visibility", "if_version"}
 )
@@ -321,6 +332,86 @@ def resolve_reference(
     return None
 
 
+def build_rows(
+    source_rows: list[Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Clip, filter and link catalog source rows (the generator shape) into API rows."""
+    rows: list[dict[str, Any]] = []
+    for source in source_rows:
+        if not isinstance(source, Mapping):
+            continue
+        try:
+            path = normalize_path(source.get("path"))
+        except ApiError:
+            continue
+        if not path or not safe_path(path):
+            continue
+        tags = [
+            clip(item, 60)
+            for item in (source.get("tags") or [])
+            if isinstance(item, str)
+        ][:16]
+        related_refs = [
+            item for item in (source.get("related") or []) if isinstance(item, str)
+        ][:20]
+        parent_ref = (
+            source.get("parent") if isinstance(source.get("parent"), str) else None
+        )
+        row = {
+            "path": path,
+            "title": clip(
+                source.get("title")
+                or Path(path).stem.replace("-", " ").replace("_", " "),
+                240,
+            ),
+            "description": clip(source.get("description"), 360),
+            "document_type": clip(source.get("document_type") or "document", 80),
+            "status": clip(source.get("status") or "unclassified", 100),
+            "root_area": clip(source.get("root_area") or "(root)", 80),
+            "tags": tags,
+            "aliases": [
+                alias
+                for item in (source.get("aliases") or [])
+                if (alias := safe_alias(item))
+            ][:8],
+            "canonical": None,
+            "has_frontmatter": bool(source.get("has_frontmatter")),
+            "internal_link_count": max(0, int(source.get("internal_link_count") or 0)),
+            "created": clip(source.get("created"), 40),
+            "updated": clip(source.get("updated"), 40),
+            "_related_refs": related_refs,
+            "_parent_ref": parent_ref,
+        }
+        rows.append(row)
+
+    by_path = {row["path"]: row for row in rows}
+    if len(by_path) != len(rows):
+        raise ApiError(
+            503,
+            "knowledge catalog contains duplicate paths",
+            code="catalog_schema_invalid",
+        )
+    known_paths = set(by_path)
+    children: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        related = [
+            resolved
+            for ref in row.pop("_related_refs", [])
+            if (resolved := resolve_reference(row["path"], ref, known_paths))
+        ]
+        parent = resolve_reference(
+            row["path"], row.pop("_parent_ref", None), known_paths
+        )
+        row["related"] = list(dict.fromkeys(related))[:20]
+        row["parent"] = parent
+        if parent:
+            children[parent].append(row["path"])
+        row["id"] = hashlib.sha256(row["path"].encode("utf-8")).hexdigest()[:12]
+    for row in rows:
+        row["children"] = sorted(children.get(row["path"], []))[:20]
+    return rows, by_path
+
+
 class CatalogStore:
     """Reload a generated catalog when its mtime changes, without reading document bodies."""
 
@@ -330,6 +421,7 @@ class CatalogStore:
         self._rows: list[dict[str, Any]] = []
         self._by_path: dict[str, dict[str, Any]] = {}
         self._meta: dict[str, Any] = {}
+        self._sources: list[Any] = []
         self._lock = RLock()
 
     def _load(self) -> None:
@@ -372,81 +464,8 @@ class CatalogStore:
                 code="catalog_too_large",
             )
 
-        rows: list[dict[str, Any]] = []
-        for source in source_rows:
-            if not isinstance(source, Mapping):
-                continue
-            try:
-                path = normalize_path(source.get("path"))
-            except ApiError:
-                continue
-            if not path or not safe_path(path):
-                continue
-            tags = [
-                clip(item, 60)
-                for item in (source.get("tags") or [])
-                if isinstance(item, str)
-            ][:16]
-            related_refs = [
-                item for item in (source.get("related") or []) if isinstance(item, str)
-            ][:20]
-            parent_ref = (
-                source.get("parent") if isinstance(source.get("parent"), str) else None
-            )
-            row = {
-                "path": path,
-                "title": clip(
-                    source.get("title")
-                    or Path(path).stem.replace("-", " ").replace("_", " "),
-                    240,
-                ),
-                "description": clip(source.get("description"), 360),
-                "document_type": clip(source.get("document_type") or "document", 80),
-                "status": clip(source.get("status") or "unclassified", 100),
-                "root_area": clip(source.get("root_area") or "(root)", 80),
-                "tags": tags,
-                "aliases": [
-                    alias
-                    for item in (source.get("aliases") or [])
-                    if (alias := safe_alias(item))
-                ][:8],
-                "canonical": None,
-                "has_frontmatter": bool(source.get("has_frontmatter")),
-                "internal_link_count": max(
-                    0, int(source.get("internal_link_count") or 0)
-                ),
-                "created": clip(source.get("created"), 40),
-                "updated": clip(source.get("updated"), 40),
-                "_related_refs": related_refs,
-                "_parent_ref": parent_ref,
-            }
-            rows.append(row)
-
-        by_path = {row["path"]: row for row in rows}
-        if len(by_path) != len(rows):
-            raise ApiError(
-                503,
-                "knowledge catalog contains duplicate paths",
-                code="catalog_schema_invalid",
-            )
-        known_paths = set(by_path)
-        children: dict[str, list[str]] = defaultdict(list)
-        for row in rows:
-            related = [
-                resolved
-                for ref in row.pop("_related_refs", [])
-                if (resolved := resolve_reference(row["path"], ref, known_paths))
-            ]
-            parent = resolve_reference(
-                row["path"], row.pop("_parent_ref", None), known_paths
-            )
-            row["related"] = list(dict.fromkeys(related))[:20]
-            row["parent"] = parent
-            if parent:
-                children[parent].append(row["path"])
-            row["id"] = hashlib.sha256(row["path"].encode("utf-8")).hexdigest()[:12]
-        for row in rows:
-            row["children"] = sorted(children.get(row["path"], []))[:20]
+        rows, by_path = build_rows(source_rows)
+        self._sources = source_rows
 
         self._rows = rows
         self._by_path = by_path
@@ -482,6 +501,47 @@ class CatalogStore:
             self._load()
             return self._rows, self._by_path, self._meta
 
+    def sources(
+        self,
+    ) -> tuple[
+        list[Any], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]
+    ]:
+        """The raw source rows with the rows built from them (one generation)."""
+        with self._lock:
+            self._load()
+            return self._sources, self._rows, self._by_path, self._meta
+
+
+def refresh_seconds_from_env() -> float:
+    raw = os.environ.get("KNOWLEDGE_CATALOG_STORE_REFRESH_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else CATALOG_STORE_REFRESH_SECONDS
+    except ValueError:
+        return CATALOG_STORE_REFRESH_SECONDS
+    return value if value >= 0 else CATALOG_STORE_REFRESH_SECONDS
+
+
+def catalog_overlay_for(store: Store | None) -> StoreCatalogOverlay | None:
+    """An overlay for the store spaces with a catalog prefix; None keeps today's catalog."""
+    if store is None:
+        return None
+    spaces = tuple(
+        sorted(
+            space
+            for space in getattr(store, "spaces", ())
+            if space in STORE_CATALOG_PREFIXES
+        )
+    )
+    if not spaces:
+        return None
+    return StoreCatalogOverlay(
+        store,
+        spaces,
+        path_filter=safe_path,
+        refresh_seconds=refresh_seconds_from_env(),
+        wait_seconds=STORE_PROBE_WAIT,
+    )
+
 
 def store_from_env() -> Store | None:
     """The Postgres store when KNOWLEDGE_STORE_DATABASE_URL is set, else None (store off)."""
@@ -497,6 +557,9 @@ def store_from_env() -> Store | None:
     )
     event_key = os.environ.get("KNOWLEDGE_EVENT_KEY", "").strip().encode() or None
     return PostgresStore(url, spaces=spaces, event_key=event_key)
+
+
+CatalogSnapshot = tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]
 
 
 class KnowledgeApi:
@@ -516,6 +579,10 @@ class KnowledgeApi:
     ) -> None:
         self.catalog = CatalogStore(catalog_path)
         self.store = store if store is not None else store_from_env()
+        self.overlay = catalog_overlay_for(self.store)
+        self._merged_lock = RLock()
+        self._merged_base: tuple[list[dict[str, Any]], int] | None = None
+        self._merged: CatalogSnapshot | None = None
         self._probe_lock = RLock()
         self._probe: Thread | None = None
         self._store_state = "checking"
@@ -664,6 +731,60 @@ class KnowledgeApi:
         with self._probe_lock:
             return self._store_state
 
+    def _catalog(self) -> CatalogSnapshot:
+        """The generated catalog, with the live store merged over its store-owned prefixes.
+
+        Without a store this is the generated catalog unchanged. A store that is down, slow
+        or not yet listed leaves the last good merge (or the generated catalog) in place.
+        """
+        if self.overlay is None:
+            return self.catalog.snapshot()
+        sources, rows, by_path, metadata = self.catalog.sources()
+        state = self.overlay.current()
+        live: dict[str, Any] = {
+            "spaces": list(self.overlay.spaces),
+            "refreshed_at": state.refreshed_at if state else None,
+            "documents": len(state.rows) if state else 0,
+            "revision": state.revision if state else None,
+        }
+        if state is None:
+            return rows, by_path, {**metadata, "live_store": live}
+        with self._merged_lock:
+            if (
+                self._merged is not None
+                and self._merged_base is not None
+                and self._merged_base[0] is rows
+                and self._merged_base[1] == state.generation
+            ):
+                return self._merged
+            merged_sources = merge_sources(sources, state, normalize_path)
+            try:
+                if len(merged_sources) > MAX_RECORDS:
+                    raise ApiError(
+                        503,
+                        "knowledge catalog exceeds the supported record count",
+                        code="catalog_too_large",
+                    )
+                merged_rows, merged_by_path = build_rows(merged_sources)
+            except ApiError as exc:
+                logging.getLogger("knowledge-api.catalog").warning(
+                    "live catalog merge refused (%s); serving the generated catalog",
+                    exc.code,
+                )
+                merged_rows, merged_by_path = rows, by_path
+            else:
+                metadata = {
+                    **metadata,
+                    "excluded_records": len(merged_sources) - len(merged_rows),
+                }
+            self._merged_base = (rows, state.generation)
+            self._merged = (
+                merged_rows,
+                merged_by_path,
+                {**metadata, "live_store": live},
+            )
+            return self._merged
+
     @staticmethod
     def _public_document(
         row: Mapping[str, Any], *, detail: bool = False
@@ -772,7 +893,7 @@ class KnowledgeApi:
         )
         limit = parse_limit(first(query, "limit"))
         offset = parse_offset(first(query, "offset"))
-        rows, _, metadata = self.catalog.snapshot()
+        rows, _, metadata = self._catalog()
         filtered = [
             row
             for row in rows
@@ -857,7 +978,7 @@ class KnowledgeApi:
         path = normalize_path(raw_path, field="path")
         if not path:
             raise ApiError(400, "path is required", code="missing_path")
-        _, by_path, _ = self.catalog.snapshot()
+        _, by_path, _ = self._catalog()
         row = by_path.get(path)
         if row is None:
             raise ApiError(
@@ -1010,6 +1131,8 @@ class KnowledgeApi:
             meta = store.delete(
                 space, doc_path, if_version=self._int(query, "if_version", None)
             )
+            if self.overlay is not None:
+                self.overlay.invalidate()
             return Response(
                 200, {"space": space, "document": meta.to_payload(with_deleted=True)}
             )
@@ -1022,6 +1145,8 @@ class KnowledgeApi:
             visibility=payload.get("visibility", "private"),
             if_version=payload.get("if_version"),
         )
+        if self.overlay is not None and result.changed:
+            self.overlay.invalidate()
         return Response(
             201 if result.changed and result.meta.version == 1 else 200,
             {
