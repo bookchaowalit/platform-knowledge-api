@@ -768,10 +768,14 @@ class KnowledgeApi:
                 merged_rows, merged_by_path = build_rows(merged_sources)
             except ApiError as exc:
                 logging.getLogger("knowledge-api.catalog").warning(
-                    "live catalog merge refused (%s); serving the generated catalog",
+                    "live catalog merge refused (%s); serving the last good catalog",
                     exc.code,
                 )
-                merged_rows, merged_by_path = rows, by_path
+                # Not retried until the store or the catalog changes again.
+                self._merged_base = (rows, state.generation)
+                if self._merged is not None:
+                    return self._merged
+                return rows, by_path, {**metadata, "live_store": live}
             else:
                 metadata = {
                     **metadata,

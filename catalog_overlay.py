@@ -63,6 +63,7 @@ LINK_PATTERN = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 HEADING_PATTERN = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 KEY_PATTERN = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$")
 ITEM_PATTERN = re.compile(r"^\s+-\s*(.*)$")
+BLOCK_SCALAR = re.compile(r"^([|>])[-+]?[0-9]?$")
 
 
 def _scalar(value: str) -> Any:
@@ -77,9 +78,10 @@ def _scalar(value: str) -> Any:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
-    """A leading ``---`` block of ``key: value``, ``key: [a, b]`` and ``- item`` lists.
+    """A leading ``---`` block of ``key: value``, ``key: [a, b]``, ``- item`` lists and
+    ``key: >`` / ``key: |`` block scalars (chomping indicators ignored).
 
-    The generator's no-PyYAML fallback, plus block lists; anything else is ignored.
+    The generator's no-PyYAML fallback, plus block lists and scalars; anything else is ignored.
     """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -91,7 +93,11 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
         return {}, False
     parsed: dict[str, Any] = {}
     key: str | None = None
-    for line in lines[1:closing]:
+    body = lines[1:closing]
+    index = 0
+    while index < len(body):
+        line = body[index]
+        index += 1
         item = ITEM_PATTERN.match(line)
         if item and key is not None and isinstance(parsed.get(key), list):
             if value := _scalar(item.group(1)):
@@ -99,7 +105,23 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], bool]:
             continue
         match = KEY_PATTERN.match(line)
         key = None
-        if match and match.group(1) in FRONTMATTER_FIELDS:
+        if not match:
+            continue
+        block = BLOCK_SCALAR.match(match.group(2).strip())
+        if block:
+            # Indented (or blank) continuation lines belong to the scalar.
+            folded: list[str] = []
+            while index < len(body) and (
+                not body[index].strip() or body[index][:1] in {" ", "\t"}
+            ):
+                folded.append(body[index].strip())
+                index += 1
+            if match.group(1) in FRONTMATTER_FIELDS:
+                joiner = " " if block.group(1) == ">" else "\n"
+                text = joiner.join(part for part in folded if part).strip()
+                parsed[match.group(1)] = text or []
+            continue
+        if match.group(1) in FRONTMATTER_FIELDS:
             key = match.group(1)
             value = _scalar(match.group(2))
             parsed[key] = [] if value is None else value
@@ -201,17 +223,28 @@ def namespace_reference(
     return ""
 
 
-def derive_source(
-    source_path: str, text: str, prefix: str, documents: frozenset[str]
+def resolve_references(
+    derived: Mapping[str, Any], prefix: str, documents: frozenset[str]
 ) -> dict[str, Any]:
-    """One catalog source row, shaped as the generator writes it."""
-    metadata, has_frontmatter = parse_frontmatter(text)
-    path = prefix + source_path
-    related = [
+    """A derived row with its parent and related resolved inside its space's documents."""
+    row = dict(derived)
+    source_path = str(row["path"])[len(prefix) :]
+    row["parent"] = (
+        namespace_reference(source_path, row.pop("_parent_ref", ""), documents, prefix)
+        or None
+    )
+    row["related"] = [
         ref
-        for item in as_string_list(metadata.get("related"))
+        for item in row.pop("_related_refs", [])
         if (ref := namespace_reference(source_path, item, documents, prefix))
     ]
+    return row
+
+
+def derive_source(source_path: str, text: str, prefix: str) -> dict[str, Any]:
+    """One catalog source row, shaped as the generator writes it (references unresolved)."""
+    metadata, has_frontmatter = parse_frontmatter(text)
+    path = prefix + source_path
     links = [
         url
         for url in LINK_PATTERN.findall(text)
@@ -226,11 +259,12 @@ def derive_source(
         "status": infer_status(source_path, metadata),
         "created": as_string(metadata.get("created")),
         "updated": as_string(metadata.get("updated")),
-        "parent": namespace_reference(
-            source_path, as_string(metadata.get("parent")), documents, prefix
-        )
-        or None,
-        "related": related,
+        # Raw references; resolve_references() resolves them against the merged catalog,
+        # so a target added later resolves without reading this document again.
+        "_parent_ref": as_string(metadata.get("parent")),
+        "_related_refs": as_string_list(metadata.get("related")),
+        "parent": None,
+        "related": [],
         "aliases": as_string_list(metadata.get("aliases")),
         "tags": as_string_list(metadata.get("tags")),
         "has_frontmatter": has_frontmatter,
@@ -247,7 +281,7 @@ class OverlayState:
     prefixes: tuple[str, ...]
     present: frozenset[str]  # every listed store document, as a catalog path
     rows: dict[str, dict[str, Any]] = field(repr=False)
-    revision: str = ""  # sha256 over every listed (path, sha256)
+    revision: str = ""  # sha256 over every included (path, sha256)
     refreshed_at: str = ""
 
 
@@ -352,12 +386,9 @@ class StoreCatalogOverlay:
             prefix = STORE_CATALOG_PREFIXES[space]
             metas = self._list(space, MAX_RECORDS - len(present))
             present.update(prefix + meta.path for meta in metas)
-            for meta in metas:
-                digest.update(f"{prefix}{meta.path}\0{meta.sha256}\0".encode())
             eligible = [
                 meta for meta in metas if self._eligible(meta.path, meta.media_type)
             ]
-            documents = frozenset(meta.path for meta in eligible)
             for meta in eligible:
                 key = (space, meta.path)
                 cached = self._cache.get(key)
@@ -366,15 +397,19 @@ class StoreCatalogOverlay:
                         document = self.store.get(space, meta.path)
                     except StoreError as exc:
                         if exc.status == 404:  # deleted after the listing
+                            present.discard(prefix + meta.path)
                             continue
                         raise
                     text = document.content.decode("utf-8", errors="replace")
                     cached = (
                         document.meta.sha256,
-                        derive_source(meta.path, text, prefix, documents),
+                        derive_source(meta.path, text, prefix),
                     )
                 cache[key] = cached
                 rows[prefix + meta.path] = cached[1]
+                # Only included documents: an excluded path (diary/entries/) never
+                # changes the revision.
+                digest.update(f"{prefix}{meta.path}\0{cached[0]}\0".encode())
         with self._lock:
             self._generation += 1
             generation = self._generation
@@ -414,8 +449,23 @@ def merge_sources(
             replaced[path] = source
         elif path in state.present:
             merged.append(source)
+    known: dict[str, set[str]] = {prefix: set() for prefix in state.prefixes}
+    for source in merged:
+        try:
+            path = normalize(source.get("path"))
+        except Exception:  # noqa: BLE001 - an invalid static path is dropped later as today
+            path = None
+        for prefix in state.prefixes:
+            if path and path.startswith(prefix):
+                known[prefix].add(path[len(prefix) :])
+    for path in state.rows:
+        for prefix in state.prefixes:
+            if path.startswith(prefix):
+                known[prefix].add(path[len(prefix) :])
+    documents = {prefix: frozenset(paths) for prefix, paths in known.items()}
     for path, derived in state.rows.items():
-        row = dict(derived)
+        prefix = next(item for item in state.prefixes if path.startswith(item))
+        row = resolve_references(derived, prefix, documents[prefix])
         if (old := replaced.get(path)) is not None:
             for name in ("parent", "related", "internal_link_count"):
                 if not row.get(name) and old.get(name):

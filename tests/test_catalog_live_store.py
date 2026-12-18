@@ -325,14 +325,93 @@ def test_a_document_deleted_mid_refresh_is_skipped_and_other_errors_fall_back(
 
 
 def test_status_and_type_follow_the_generator_rules():
-    from catalog_overlay import derive_source
+    from catalog_overlay import derive_source, resolve_references
 
     row = derive_source(
         "plans/archive/runbook-x.md",
         "---\ntags: [a, [b]]\naliases: x\nparent: https://example.com\n---\n",
         "knowledge-base/",
-        frozenset(),
     )
     assert (row["status"], row["document_type"]) == ("historical", "runbook")
-    assert row["parent"] is None
+    assert resolve_references(row, "knowledge-base/", frozenset())["parent"] is None
     assert row["aliases"] == ["x"]
+
+
+def detail_of(api: KnowledgeApi, path: str) -> dict[str, Any]:
+    response = api.handle("GET", f"/api/v1/knowledge/document?path={path}")
+    assert response.status == 200, response.payload
+    return response.payload["document"]
+
+
+def test_a_reference_to_a_document_added_later_resolves_without_a_reread(tmp_path):
+    store = CountingStore()
+    store.put(SPACE, "notes/a.md", b"---\nparent: hub.md\nrelated: [b.md]\n---\n# A\n")
+    api = make(tmp_path, store)
+    first = detail_of(api, "knowledge-base/notes/a.md")
+    assert (first["parent"], first["related"]) == (None, [])
+
+    put(api, "notes/hub.md", "# Hub\n")
+    put(api, "notes/b.md", "# B\n")
+    later = detail_of(api, "knowledge-base/notes/a.md")
+    assert later["parent"] == "knowledge-base/notes/hub.md"
+    assert later["related"] == ["knowledge-base/notes/b.md"]
+    assert detail_of(api, "knowledge-base/notes/hub.md")["children"] == [
+        "knowledge-base/notes/a.md"
+    ]
+    assert store.gets.count("notes/a.md") == 1
+
+
+def test_a_document_gone_before_it_is_read_drops_its_static_row(tmp_path):
+    store = RacingStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/gone.md", b"# Gone\n")
+    api = make(
+        tmp_path,
+        store,
+        {"path": "knowledge-base/notes/gone.md", "title": "Gone (static)"},
+    )
+    payload = search(api)
+    assert paths(payload) == []
+    assert payload["summary"]["documents_total"] == 0
+
+
+def test_a_refused_merge_keeps_the_last_good_merge(tmp_path, monkeypatch):
+    store = MemoryStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/a.md", b"# A\n")
+    api = make(tmp_path, store, *STATIC)
+    good = search(api)
+    assert paths(good) == ["docs/a.md", "knowledge-base/notes/a.md"]
+
+    monkeypatch.setattr("server.MAX_RECORDS", 2)
+    put(api, "notes/b.md", "# B\n")
+    again = search(api)
+    assert paths(again) == paths(good)
+    assert again["catalog"]["live_store"] == good["catalog"]["live_store"]
+
+
+def test_excluded_documents_never_change_the_live_revision(tmp_path):
+    store = MemoryStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/a.md", b"# A\n")
+    api = make(tmp_path, store)
+    before = search(api)["catalog"]["live_store"]["revision"]
+
+    put(api, "diary/entries/2026-12-18.md", "# Private\n")
+    assert search(api)["catalog"]["live_store"]["revision"] == before
+
+    put(api, "notes/a.md", "# A changed\n")
+    assert search(api)["catalog"]["live_store"]["revision"] != before
+
+
+def test_block_scalars_give_their_text():
+    text = (
+        "---\ndescription: >-\n  Folded over\n  two lines.\n\ntitle: |\n"
+        "  Line one\n  Line two\nignored: >\n  skipped\ntags: [a]\n---\n"
+    )
+    assert parse_frontmatter(text) == (
+        {
+            "description": "Folded over two lines.",
+            "title": "Line one\nLine two",
+            "tags": ["a"],
+        },
+        True,
+    )
+    assert parse_frontmatter("---\ndescription: |+\n---\n") == ({}, True)
