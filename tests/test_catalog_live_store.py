@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+import server
 from catalog_overlay import parse_frontmatter
 from document_store import Document, MemoryStore, Page, StoreError
 from server import CATALOG_SCHEMA_VERSION, KnowledgeApi
@@ -415,3 +416,65 @@ def test_block_scalars_give_their_text():
         True,
     )
     assert parse_frontmatter("---\ndescription: |+\n---\n") == ({}, True)
+
+
+def test_a_refused_merge_after_a_new_catalog_serves_the_new_catalog(
+    tmp_path, monkeypatch
+):
+    store = MemoryStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/a.md", b"# A\n")
+    api = make(tmp_path, store, *STATIC)
+    old = search(api)["catalog"]["revision"]
+
+    import os
+
+    catalog = write_catalog(
+        tmp_path, *STATIC, {"path": "docs/b.md"}, {"path": "docs/c.md"}
+    )
+    stat = catalog.stat()
+    os.utime(catalog, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    monkeypatch.setattr("server.MAX_RECORDS", 3)
+    payload = search(api)
+    assert payload["catalog"]["revision"] != old
+    assert sorted(paths(payload)) == [
+        "docs/a.md",
+        "docs/b.md",
+        "docs/c.md",
+        "knowledge-base/notes/old.md",
+    ]
+
+
+def test_a_refused_merge_is_not_rebuilt_on_every_request(tmp_path, monkeypatch):
+    monkeypatch.setattr("server.MAX_RECORDS", 1)
+    store = MemoryStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/a.md", b"# A\n")
+    api = make(tmp_path, store, *STATIC)
+    merges: list[int] = []
+    real_merge = server.merge_sources
+
+    def counting_merge(*args):
+        merges.append(1)
+        return real_merge(*args)
+
+    monkeypatch.setattr("server.merge_sources", counting_merge)
+    first = search(api)
+    second = search(api)
+    assert paths(first) == paths(second) == ["docs/a.md", "knowledge-base/notes/old.md"]
+    assert len(merges) == 1
+
+
+def test_a_held_binary_markdown_document_counts_in_the_revision(tmp_path):
+    store = MemoryStore(spaces=(SPACE,))
+    store.put(SPACE, "notes/a.md", b"# A\n")
+    store.put(SPACE, "notes/raw.md", b"\x00", media_type="application/octet-stream")
+    api = make(tmp_path, store, {"path": "knowledge-base/notes/raw.md", "title": "Raw"})
+    before = search(api)
+    assert "knowledge-base/notes/raw.md" in paths(before)
+    store.delete(SPACE, "notes/raw.md")
+    api.overlay.invalidate()
+    after = search(api)
+    assert "knowledge-base/notes/raw.md" not in paths(after)
+    assert (
+        after["catalog"]["live_store"]["revision"]
+        != before["catalog"]["live_store"]["revision"]
+    )

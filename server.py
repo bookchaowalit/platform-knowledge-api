@@ -583,6 +583,8 @@ class KnowledgeApi:
         self._merged_lock = RLock()
         self._merged_base: tuple[list[dict[str, Any]], int] | None = None
         self._merged: CatalogSnapshot | None = None
+        # The last good merge and the static rows it was built from.
+        self._good: tuple[list[dict[str, Any]], CatalogSnapshot] | None = None
         self._probe_lock = RLock()
         self._probe: Thread | None = None
         self._store_state = "checking"
@@ -771,23 +773,27 @@ class KnowledgeApi:
                     "live catalog merge refused (%s); serving the last good catalog",
                     exc.code,
                 )
-                # Not retried until the store or the catalog changes again.
-                self._merged_base = (rows, state.generation)
-                if self._merged is not None:
-                    return self._merged
-                return rows, by_path, {**metadata, "live_store": live}
+                # The last good merge holds only for the same generated catalog: after a
+                # new one is loaded its revision must show (deploy_catalog.py checks it).
+                if self._good is not None and self._good[0] is rows:
+                    result = self._good[1]
+                else:
+                    result = (rows, by_path, {**metadata, "live_store": live})
             else:
-                metadata = {
-                    **metadata,
-                    "excluded_records": len(merged_sources) - len(merged_rows),
-                }
+                result = (
+                    merged_rows,
+                    merged_by_path,
+                    {
+                        **metadata,
+                        "excluded_records": len(merged_sources) - len(merged_rows),
+                        "live_store": live,
+                    },
+                )
+                self._good = (rows, result)
+            # Cached per (generated catalog, overlay generation), refused or not.
             self._merged_base = (rows, state.generation)
-            self._merged = (
-                merged_rows,
-                merged_by_path,
-                {**metadata, "live_store": live},
-            )
-            return self._merged
+            self._merged = result
+            return result
 
     @staticmethod
     def _public_document(

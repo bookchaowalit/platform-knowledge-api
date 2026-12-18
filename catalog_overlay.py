@@ -389,6 +389,11 @@ class StoreCatalogOverlay:
             eligible = [
                 meta for meta in metas if self._eligible(meta.path, meta.media_type)
             ]
+            included = {meta.path for meta in eligible}
+            for meta in metas:
+                # Held but not derived (a .md stored as binary) keeps its static row.
+                if meta.path not in included and self.path_filter(meta.path):
+                    digest.update(f"{prefix}{meta.path}\0kept\0".encode())
             for meta in eligible:
                 key = (space, meta.path)
                 cached = self._cache.get(key)
