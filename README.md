@@ -36,6 +36,18 @@ The listener defaults to `127.0.0.1:3430`. Configure `KNOWLEDGE_API_HOST`,
 `KNOWLEDGE_API_PORT`, or `KNOWLEDGE_API_CATALOG_PATH` as needed. `--catalog`
 accepts an isolated test catalog. No database migration or ingestion is needed.
 Refresh the catalog explicitly after source changes; file mtime triggers reload.
+
+**Live store overlay.** When the document store is configured, the catalog routes merge it
+over the generated catalog for each store space with a catalog prefix (today only
+`knowledge-base` -> `knowledge-base/`, table `STORE_CATALOG_PREFIXES` in
+[catalog_overlay.py](catalog_overlay.py)): documents added through the store are found at once,
+deleted ones drop out, and changed ones get fresh metadata, derived from frontmatter and the
+first heading with the generator's rules and privacy filters. The overlay refreshes at most every
+`KNOWLEDGE_CATALOG_STORE_REFRESH_SECONDS` (default 60) and right after a write through this API;
+it reads a document again only when its sha256 changed. If the store fails, the last good merge
+(or the generated catalog alone) is served. `catalog.live_store` reports the spaces, the last
+refresh and the store revision; `catalog.revision` stays the generated file's hash, which
+`scripts/deploy_catalog.py` verifies.
 Catalog replacement should be atomic. A request uses one consistent snapshot.
 
 ## Document store (SPEC-002)
