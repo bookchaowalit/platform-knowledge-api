@@ -688,7 +688,10 @@ def build_server(
     server: StrictMCPServer | None = None,
     write_token: Callable[[], str] | None = None,
     embed: EmbedQuery | None = None,
+    deletes: bool = True,
 ) -> Toolbox:
+    """``deletes=False`` leaves ``knowledge.store.delete`` out while ``put`` stays: a client that
+    may save but never delete, for example ChatGPT through a Secure MCP Tunnel."""
     box = Toolbox(
         "knowledge",
         "Solo Empire knowledge: the hosted document store (knowledge.store.*), which holds "
@@ -780,6 +783,9 @@ def build_server(
             ),
             write=True,
         )
+
+    if not deletes:
+        return box
 
     @box.tool(
         "knowledge.store.delete",
@@ -894,6 +900,8 @@ def main() -> None:
         read_only=not writable,
         write_token=(lambda: mint(scope=WRITE_SCOPE)) if writable else None,
         embed=local_embedder(),
+        # KNOWLEDGE_MCP_DELETE=0 keeps put but leaves the delete tool out.
+        deletes=os.environ.get("KNOWLEDGE_MCP_DELETE", "").strip() != "0",
     ).server.run("stdio")
 
 
