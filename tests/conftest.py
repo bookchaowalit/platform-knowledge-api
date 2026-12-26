@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,26 @@ import pytest
 from server import CATALOG_SCHEMA_VERSION, KnowledgeApi
 
 MakeApi = Callable[..., KnowledgeApi]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def temp_folders_are_removed(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """What a test makes with tempfile.mkdtemp() goes into one folder that is removed at the end.
+
+    test_deploy_catalog.py left about 100 folders in /tmp per run. TMPDIR is set too, for the scripts a test starts.
+    """
+    tmp_path_factory.getbasetemp()  # pytest's own folder stays where it is
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="knowledge-test-", ignore_cleanup_errors=True
+        ) as folder,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        patch.setattr(tempfile, "tempdir", folder)
+        patch.setenv("TMPDIR", folder)
+        yield
 
 
 @pytest.fixture
