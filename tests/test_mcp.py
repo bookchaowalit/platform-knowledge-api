@@ -567,7 +567,13 @@ def test_a_search_answers_with_the_documents_only():
         "catalog_modified_at": "2026-01-01T00:00:00Z",
         "documents": [{"path": "docs/a.md"}],
     }
-    assert "keywords" in mod.found({**CATALOG, "documents": []})["hint"]
+    assert (
+        "keywords"
+        in mod.found({"summary": {"documents_matched": 0}, "documents": []})["hint"]
+    )
+    assert "hint" not in mod.found(
+        {**CATALOG, "documents": []}
+    )  # only past the last page
     assert mod.found({"ok": True}) == {"ok": True}
 
 

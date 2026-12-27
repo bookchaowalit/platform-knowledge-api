@@ -595,7 +595,7 @@ def found(answer: Any) -> Any:
         "catalog_modified_at": catalog.get("modified_at"),
         "documents": answer["documents"],
     }
-    if not answer["documents"]:
+    if not out["matched"]:
         out["hint"] = (
             "This search looks at names, types and tags, not at the text. Try one or two keywords "
             "in the other language, or knowledge.store.list with a prefix such as decisions/."
@@ -694,8 +694,8 @@ def build_server(
     @box.tool(
         "knowledge.search",
         Search,
-        "Search the document catalog metadata (names, types, tags; not the text) by one or two "
-        "keywords, area, type, status or tag.",
+        "Search the document catalog metadata: q is one or two keywords found in a name, path, "
+        "description or tag (not in the text); area, type, status and tag narrow it.",
     )
     def search(a: Search) -> Any:
         answer = box.call(
