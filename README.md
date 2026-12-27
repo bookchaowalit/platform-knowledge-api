@@ -107,6 +107,9 @@ from `client.env` (read as data, mode 0600 required).
 `--prune` deletes store documents that are no longer in the source, before it writes, so a
 file that became a folder frees its name; deleted versions stay in the history.
 
+`knowledge.search` over the MCP answers with the matching documents only (`overview: true` adds the counts
+of the whole catalog, about 9 kB). The HTTP route is unchanged.
+
 The MCP adds `knowledge.store.list`, `.get`, `.history`, `.put` and `.delete`. Writes are
 off unless the MCP registration sets `KNOWLEDGE_MCP_WRITE=1`; they then mint a separate
 `knowledge:write` token. An agent can only write private documents (publishing is an owner

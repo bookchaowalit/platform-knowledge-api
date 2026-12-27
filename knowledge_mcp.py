@@ -583,6 +583,26 @@ def query(
     return {(rename or {}).get(key, key): value for key, value in values.items()}
 
 
+def found(answer: Any) -> Any:
+    """The matching documents without the counts of the whole catalog, which are the same in every
+    answer and about 9 kB of it (measured 2026-12-28): a model reads all of it each time."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("documents"), list):
+        return answer
+    summary, catalog = answer.get("summary") or {}, answer.get("catalog") or {}
+    out = {
+        "matched": summary.get("documents_matched", len(answer["documents"])),
+        "searched": summary.get("documents_total"),
+        "catalog_modified_at": catalog.get("modified_at"),
+        "documents": answer["documents"],
+    }
+    if not answer["documents"]:
+        out["hint"] = (
+            "This search looks at names, types and tags, not at the text. Try one or two keywords "
+            "in the other language, or knowledge.store.list with a prefix such as decisions/."
+        )
+    return out
+
+
 def new_key() -> str:
     return f"mcp-{uuid.uuid4().hex}"
 
@@ -599,6 +619,10 @@ class Search(Strict):
     tag: str | None = Field(default=None, max_length=60)
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0, le=5000)
+    overview: bool = Field(
+        default=False,
+        description="Also the counts of the whole catalog by area, type, status and tag.",
+    )
 
 
 class DocumentRef(Strict):
@@ -670,10 +694,14 @@ def build_server(
     @box.tool(
         "knowledge.search",
         Search,
-        "Search the document catalog metadata by text, area, type, status or tag.",
+        "Search the document catalog metadata (names, types, tags; not the text) by one or two "
+        "keywords, area, type, status or tag.",
     )
     def search(a: Search) -> Any:
-        return box.call("GET", "/api/v1/knowledge", params=query(a))
+        answer = box.call(
+            "GET", "/api/v1/knowledge", params=query(a, drop=("overview",))
+        )
+        return answer if a.overview else found(answer)
 
     @box.tool(
         "knowledge.document.get",

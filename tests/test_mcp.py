@@ -548,3 +548,31 @@ def test_deletes_off_keeps_put_and_drops_delete():
             "knowledge.store.delete",
             {"space": "knowledge-base", "path": "a.md", "if_version": 1},
         )
+
+
+CATALOG = {
+    "schema_version": "v1",
+    "catalog": {"modified_at": "2026-01-01T00:00:00Z", "scope": {"excluded": ["x"]}},
+    "summary": {"documents_total": 9, "documents_matched": 1},
+    "shelves": [{"key": "docs"}],
+    "signals": {"statuses": []},
+    "documents": [{"path": "docs/a.md"}],
+}
+
+
+def test_a_search_answers_with_the_documents_only():
+    assert mod.found(CATALOG) == {
+        "matched": 1,
+        "searched": 9,
+        "catalog_modified_at": "2026-01-01T00:00:00Z",
+        "documents": [{"path": "docs/a.md"}],
+    }
+    assert "keywords" in mod.found({**CATALOG, "documents": []})["hint"]
+    assert mod.found({"ok": True}) == {"ok": True}
+
+
+def test_the_overview_is_an_own_choice_and_is_not_sent_to_the_api():
+    assert mod.Search().overview is False
+    assert "overview" not in mod.query(
+        mod.Search(q="x", overview=True), drop=("overview",)
+    )
