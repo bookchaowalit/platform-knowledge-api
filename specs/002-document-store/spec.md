@@ -129,6 +129,7 @@ Standard: ADR-0004 — TDD + SDD (architecture-docs, `docs/architecture/decision
 | `GET /api/v1/store/history` | new | `space`, `path` → `{versions: [meta + deleted]}` |
 | `PUT /api/v1/store/document` | new | query `space`, `path`; JSON `{content | content_base64, media_type?, visibility?, if_version?}` → meta + `changed` |
 | `DELETE /api/v1/store/document` | new | `space`, `path`, optional `if_version` → meta of the delete version |
+| `POST /api/v1/store/inbox` | new (inbox, own scope `knowledge:inbox`) | JSON `{source, title, content, tags?}` → `201 {space, path, version}`; create-only note under `inbox/`, server-chosen path; full contract in the README section "Inbox (append-only notes)" |
 | MCP `knowledge.store.list/get/put/delete` | new | as above, one call each |
 
 - **Data model / migration:** `store_documents(space, path, version, sha256, size, media_type, visibility, content bytea, updated_at)` primary key (space, path); `store_versions(space, path, version, sha256, size, media_type, visibility, content bytea null for a delete, deleted, created_at)` primary key (space, path, version). Created idempotently by `scripts/store_migrate.py` with the owner role (`CREATE TABLE IF NOT EXISTS`); the service never runs DDL, and the runtime role gets only `SELECT, INSERT, UPDATE, DELETE` on the two tables.
