@@ -720,7 +720,9 @@ def test_a_copy_in_another_folder_is_not_overwritten() -> None:
     assert chat_import.existing_by_key({other_year: {}}, folder) == {}
 
 
-def test_idless_conversations_that_differ_later_are_both_kept() -> None:
+def test_idless_conversations_that_look_alike_are_reported_not_written(
+    client: store_sync.StoreClient,
+) -> None:
     def record(*texts: str) -> dict[str, Any]:
         return {
             "chat_messages": [
@@ -729,15 +731,22 @@ def test_idless_conversations_that_differ_later_are_both_kept() -> None:
             ]
         }
 
-    def ids(*records: dict[str, Any]) -> list[tuple[str, int]]:
+    def read(*records: dict[str, Any]) -> list[chat_import.Conversation]:
         source = chat_import.Source("conversations.json", "0" * 64, list(records))
-        return [(c.id, len(c.messages)) for c in chat_import.conversations([source])]
+        return chat_import.conversations([source])
 
-    both = ids(record("hi", "one"), record("hi", "two"), record("hi", "two"))
-    assert len({key for key, _ in both}) == 2
-    # The same conversation with more messages stays one document.
-    grown = ids(record("hi"), record("hi", "one"))
-    assert [count for _, count in grown] == [2]
+    # The same conversation with more messages is one document.
+    grown = read(record("hi"), record("hi", "one"))
+    assert [len(c.messages) for c in grown] == [2]
+    assert len(chat_import.run_import(client, SPACE, grown).new) == 1
+    before = stored(client)
+
+    one, two = record("hi", "one"), record("hi", "two")
+    for records in ((one, two), (two, one), (one, two, one)):
+        report = chat_import.run_import(client, SPACE, read(*records))
+        assert len(report.failed) == 1
+        assert (report.new, report.changed) == ([], [])
+    assert stored(client) == before
 
 
 def test_dry_run_plans_when_the_store_does_not_answer(

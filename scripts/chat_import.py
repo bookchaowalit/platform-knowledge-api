@@ -168,6 +168,7 @@ class Conversation:
     source_name: str
     source_sha256: str
     company: bool
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True)
@@ -543,12 +544,11 @@ def conversations(
             key = (found.provider, found.id)
             old = latest.get(key)
             if old and found.id.startswith("noid-") and not _continues(old, found):
-                # Same title, start and first message, but another conversation.
-                texts = "\n".join(f"{m.role}:{m.text}" for m in found.messages)
-                digest = hashlib.sha256(texts.encode()).hexdigest()[:12]
-                found = dataclasses.replace(found, id=f"{found.id}-{digest}")
-                key = (found.provider, found.id)
-                old = latest.get(key)
+                # Same title, start and first message, but another conversation: nothing
+                # tells them apart in a later export, so neither is written.
+                old = latest[key] = dataclasses.replace(old, ambiguous=True)
+            if old and old.ambiguous:
+                continue
             floor = datetime.min.replace(tzinfo=UTC)
             if old is None or (found.updated or floor) >= (old.updated or floor):
                 latest[key] = found
@@ -704,6 +704,11 @@ def run_import(
                 report.empty += 1
                 continue
             key = conversation_key(conversation)
+            if conversation.ambiguous:
+                report.failed.append(
+                    f"conversations without an id look alike, key {key}"
+                )
+                continue
             if claimed.setdefault(key, conversation.id) != conversation.id:
                 report.failed.append(f"two conversations share the key {key}")
                 continue
