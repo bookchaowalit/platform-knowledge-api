@@ -655,9 +655,18 @@ def test_passwords_in_markdown_labels_and_addresses_are_hidden() -> None:
         f"|2-\n    {word}",
         f"|-2\n    {word}",
         f'"first\n  {word}"',
+        f'"first\n\n  {word}"',
+        f"\n```\n{word}\n```",
+        f"\n```text\n{word}\n```",
         f"|\n  first line\n\n  {word}\n",
     ):
-        for name in (label, f"**{label}**", label.upper()):
+        for name in (
+            label,
+            f"**{label}**",
+            label.upper(),
+            "SECRET" + "_KEY",
+            f"db_{label}_main",
+        ):
             assert word not in chat_import.scrub(f"{name}: {value}"), value
     assert chat_import.scrub(f"{label}: |\n  {word}\nnext: line").endswith("next: line")
     plain = "see https://example.test:8080/a and http://localhost:3000"
