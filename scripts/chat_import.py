@@ -88,7 +88,8 @@ SECRET_NAME = (
     r"|api[_ -]?key|access[_ -]?key|private[_ -]?key|token(?![a-rt-z]|s\b))"
 )
 GIVES_A_SECRET = re.compile(
-    rf"(?i){SECRET_NAME}[\w-]{{0,60}}[\\\"'`*_)\]]{{0,8}}\s{{0,20}}(?:[:=|\uff1a]|\bis\b|คือ)"
+    # The sign may come later on the line: "password (temporary): ...", "**Password** = ...".
+    rf"(?i){SECRET_NAME}(?:[^\n:=|\uff1a]{{0,80}}[:=|\uff1a]|\s{{1,20}}[:=|\uff1a]|[^\n]{{0,20}}(?:\bis\b|คือ))"
     rf"|--[\w-]{{0,30}}{SECRET_NAME}[\w-]{{0,30}}\s+\S"
     r"|\b(?:mysql|mysqldump|mariadb|sshpass)\b[^\n]{0,200}\s-p\s?\S|\bidentified\s+by\b"
 )
@@ -611,8 +612,10 @@ def is_older(conversation: Conversation, theirs: bytes) -> bool:
     head = theirs.partition(b"\n# ")[0]
     found = re.search(rb"^updated: (\S+)$", head, re.MULTILINE)
     exact = re.search(rb"^updated_us: (\d+)$", head, re.MULTILINE)
-    if not found or conversation.updated is None:
+    if not found:
         return False
+    if conversation.updated is None:  # nothing says this copy is newer
+        return True
     ours = (_stamp(conversation.updated).encode(), conversation.updated.microsecond)
     return ours < (found.group(1), int(exact.group(1)) if exact else 0)
 

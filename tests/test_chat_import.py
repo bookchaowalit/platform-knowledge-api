@@ -621,6 +621,8 @@ def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
         "api" + "_key",
         "access" + "_token",
         f"db_{label}_main",
+        f"Database {label} (temporary)",
+        f"{label} for the shop, new one",
         "รหัสผ่าน",
     ):
         for value in (
