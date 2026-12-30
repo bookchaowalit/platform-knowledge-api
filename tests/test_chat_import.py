@@ -632,3 +632,18 @@ def test_old_text_stays_beside_tool_blocks_and_bad_characters_do_not_stop_the_ru
     (conversation,) = load(export, with_tools=True)
     body = chat_import.render(conversation).decode()
     assert "Old text ?\n\n[tool_use: calendar]" in body
+
+
+def test_passwords_in_markdown_labels_and_addresses_are_hidden() -> None:
+    word = "plain" + "word"
+    for text in (
+        f"**Password:** {word}",
+        f"**Password**: `{word}`",
+        f"password: `{word}`",
+        f"postgresql://owner:{word}@db.example.test:5432/app",
+        f"redis://:{word}@cache.example.test",
+        f"mysql://owner:p@{word}@db.example.test/app",
+    ):
+        assert word not in chat_import.scrub(text), text
+    plain = "see https://example.test:8080/a and http://localhost:3000"
+    assert chat_import.scrub(plain) == plain

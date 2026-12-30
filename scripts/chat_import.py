@@ -75,7 +75,7 @@ SECRET_LIKE = re.compile(
     r"|github_pat_\w{20,}|xox[abpr]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
     r"|(?i:[\"']?(?:password|passwd|รหัสผ่าน|token|secret|api[_ -]?key|access[_-]?key"
-    r"|client[_-]?secret)\\?[\"']?\s*[:=]\s*)"
+    r"|client[_-]?secret)\\?[\"']?[*_`]*\s*[:=][*_`]*\s*[*_`]*)"  # also **Password:** `x`
     # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
     # the rest of the line. The quote itself may be escaped (JSON inside JSON).
     r"(?:(?P<quote>\\?[\"'])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
@@ -83,6 +83,8 @@ SECRET_LIKE = re.compile(
     re.DOTALL,
 )
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
+# The password in an address: postgresql://user:password@host (it may hold a bare "@").
+USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/]+(?=@)", re.IGNORECASE)
 QUERY = re.compile(
     r"(?i)([?&#](?:code|token|access_token|id_token|key|apikey|api_key|sig|signature"
     r"|secret|auth|password|x-amz-[a-z-]+)=)[^&\s#]+"
@@ -101,6 +103,7 @@ def scrub(text: str) -> str:
     URL parameters, and any long run of letters mixed with digits (a safety net)."""
     # "Bearer ..." first: hiding `token: Bearer` would leave the credential after it bare.
     text = SECRET_LIKE.sub(HIDDEN, AUTH.sub(lambda m: m.group(1) + " " + HIDDEN, text))
+    text = USERINFO.sub(lambda m: m.group(1) + HIDDEN, text)
     text = QUERY.sub(lambda m: m.group(1) + HIDDEN, text)
     parts = re.split(r"(https?://\S+)", text)
     text = "".join(
