@@ -314,7 +314,6 @@ def test_keys_are_hidden_everywhere(tmp_path: Path) -> None:
         ),
         "ghp_" + "0123456789abcdefghij0123456789abcdef",
         "https://x.test/cb?code=abc123&state=ok",
-        "รหัสผ่าน: mysecretpass\n",  # the whole line goes
         "AKIA" + "ABCDEFGHIJKLMNOP",
     ],
 )
@@ -547,21 +546,6 @@ def test_untitled_undated_and_idless_conversations_still_get_a_stable_path() -> 
     assert chat_import.slugify("  ราคา / Price?? 2025!  ") == "ราคา-price-2025"
 
 
-def test_a_quoted_password_with_spaces_goes_whole() -> None:
-    word = "correct horse " + "battery"
-    for text in (
-        f'password: "{word}" ok',
-        f"password='{word}' ok",
-        f'{{\\"password\\": \\"{word}\\"}} ok',
-    ):
-        hidden = chat_import.scrub(text)
-        assert "horse" not in hidden
-        assert "battery" not in hidden
-        assert hidden.endswith("ok")
-    assert "horse" not in chat_import.scrub(f'token = "{word}\nnext line')
-    assert "next line" in chat_import.scrub(f'token = "{word}\nnext line')
-
-
 def test_an_edit_of_a_source_line_inside_a_message_is_a_change() -> None:
     head = b"---\nsource_file: a.zip\n---\n\n## You\n\n"
     assert chat_import.same_text(
@@ -578,17 +562,6 @@ def test_claude_tool_calls_keep_arguments_and_answers() -> None:
     assert tool("tool_use", call) == '[tool_use: calendar] {"day": "จันทร์"}'
     answer = {"name": "calendar", "content": [{"type": "text", "text": "free"}]}
     assert tool("tool_result", answer) == "[tool_result: calendar] free"
-
-
-def test_an_escaped_quote_does_not_end_a_password() -> None:
-    for text in (
-        r'password: "abc\"horse battery" ok',
-        r"{\"password\": \"abc\\\"horse battery\"} ok",
-    ):
-        hidden = chat_import.scrub(text)
-        assert "horse" not in hidden
-        assert "battery" not in hidden
-        assert hidden.endswith("ok")
 
 
 def test_a_bearer_value_after_a_key_name_is_hidden() -> None:
@@ -634,40 +607,45 @@ def test_old_text_stays_beside_tool_blocks_and_bad_characters_do_not_stop_the_ru
     assert "Old text ?\n\n[tool_use: calendar]" in body
 
 
-def test_passwords_in_markdown_labels_and_addresses_are_hidden() -> None:
+def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
+    word = "plain" + "word"
+    label = "pass" + "word"
+    for name in (
+        label,
+        f"**{label}**",
+        f'"{label}"',
+        f'\\"{label}\\"',
+        label.upper(),
+        "SECRET" + "_KEY",
+        f"db_{label}_main",
+        "รหัสผ่าน",
+    ):
+        for value in (
+            word,
+            f'"two words {word}"',
+            f"`{word}`",
+            f"|2-  # note\r\n  first\r\n\r\n  {word}",
+            f"\n```text\n{word}\n```",
+            f"\n\n{word}",
+        ):
+            for sign in (":", " ="):
+                text = f"before {name}{sign} {value} after"
+                assert chat_import.scrub(text) == chat_import.WITHHELD, text
+    assert word not in chat_import.scrub(f"the {label} is {word}")
+    assert word not in chat_import.scrub(f"รหัสผ่านคือ {word}")
+    kept = "How do I reset a forgotten password? Use the link on the sign-in page."
+    assert chat_import.scrub(kept) == kept
+
+
+def test_passwords_in_addresses_are_hidden() -> None:
     word = "plain" + "word"
     for text in (
-        f"**Password:** {word}",
-        f"**Password**: `{word}`",
-        f"password: `{word}`",
         f"postgresql://owner:{word}@db.example.test:5432/app",
         f"redis://:{word}@cache.example.test",
         f"mysql://owner:p@{word}@db.example.test/app",
+        f"https://example.test/cb?password={word}&state=ok",
     ):
-        assert word not in chat_import.scrub(text), text
-    label = "pass" + "word"
-    for value in (
-        f"`two words {word}`",
-        f"**{word}**",
-        f"two, words {word}",
-        f"|\n  first line\n  {word}\n",
-        f">-\n    {word}",
-        f"|2-\n    {word}",
-        f"|-2\n    {word}",
-        f'"first\n  {word}"',
-        f'"first\n\n  {word}"',
-        f"\n```\n{word}\n```",
-        f"\n```text\n{word}\n```",
-        f"|\n  first line\n\n  {word}\n",
-    ):
-        for name in (
-            label,
-            f"**{label}**",
-            label.upper(),
-            "SECRET" + "_KEY",
-            f"db_{label}_main",
-        ):
-            assert word not in chat_import.scrub(f"{name}: {value}"), value
-    assert chat_import.scrub(f"{label}: |\n  {word}\nnext: line").endswith("next: line")
+        assert word not in chat_import.scrub(f"see {text} now"), text
+        assert chat_import.scrub(f"see {text} now").endswith(" now")
     plain = "see https://example.test:8080/a and http://localhost:3000"
     assert chat_import.scrub(plain) == plain

@@ -17,10 +17,11 @@ renamed conversation keeps its path and no duplicate is made. A document is writ
 when its text differs from the store's, with the version just read as ``if_version``; a
 document somebody changed in the meantime is refused, never overwritten.
 
-Before anything is written, text that looks like a key, token or password is replaced by
-``<hidden>``, and a conversation that names the company (NexaTech and the names the owner's
+Before anything is written, text that looks like a key or token is replaced by ``<hidden>``,
+a message that gives a password ("password: ...") is withheld whole, and a conversation that names the company (NexaTech and the names the owner's
 guard blocks) is left out; only their number is printed. ``--dry-run`` prints the counts
 and the paths, and writes nothing. No message text is printed in either mode.
+Run one import at a time: two at once can write a renamed conversation twice.
 
 Tokens are minted as in ``store_sync.py``.
 """
@@ -74,17 +75,18 @@ SECRET_LIKE = re.compile(
     r"(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+|sk-[\w-]{16,}|gh[pousr]_\w{20,}"
     r"|github_pat_\w{20,}|xox[abpr]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|(?i:[\"']?(?:(?P<pw>(?<![?&])(?:password|passwd|รหัสผ่าน|secret))|token|api[_ -]?key|access[_-]?key"
-    r"|client[_-]?secret)(?:[_-]\w+)*\\?[\"']?[*_`]*\s*[:=][*_]*\s*[*_]*)"  # also **Password:** `x y`
-    # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
-    # the rest of the line and the indented lines under it (YAML). The quote itself may be escaped (JSON inside JSON).
-    r"(?:```.*?(?:```|\Z)|(?P<quote>\\?[\"'`])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]|\n(?=[ \t]*\n|[ \t]+\S)))*(?P=quote)?"
-    # A YAML block (password: |) goes with its indented and blank lines. A bare password may hold
-    # spaces and commas: the rest of its line goes. Other bare values end at a space.
-    r"|[|>][+-]?\d?[+-]?[ \t]*\n(?:[ \t]+\S[^\n]*(?:\n|$)|[ \t]*\n)+"
-    r"|(?(pw)[^\n]+|[^\s\"'}]+)))",
+    r"|(?i:[\"']?(?:token|api[_ -]?key|access[_-]?key)(?:[_-]\w+)*\\?[\"']?[*_`]*\s*[:=][*_]*\s*[*_]*)"
+    r"(?:(?P<quote>\\?[\"'`])(?:(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?|[^\s\"'}]+))",
     re.DOTALL,
 )
+# A password has no shape of its own, and people write it in too many ways to cut it out
+# (quotes, YAML blocks, code fences, the next line). So a message that gives one is
+# withheld whole. "?password=" in an address is left to QUERY.
+PASSWORD = re.compile(
+    r"(?i)(?<![?&])(?:pass(?:word|wd|phrase|code)|pwd|รหัสผ่าน|พาสเวิร์ด|secret)s?(?:[_-]\w+)*"
+    r"\\*[\"'`*_)\]]*\s*(?:[:=|\uff1a]|\bis\b|คือ)"
+)
+WITHHELD = "<hidden: a password was written here>"
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
 # The password in an address: postgresql://user:password@host (it may hold a bare "@").
 USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/]+(?=@)", re.IGNORECASE)
@@ -102,8 +104,10 @@ def _mixed(run: str) -> bool:
 
 
 def scrub(text: str) -> str:
-    """Hide what looks like a key or password: known key shapes, ``Bearer ...``, secret
+    """Hide what looks like a key; a text that gives a password goes whole. Known key shapes, ``Bearer ...``, secret
     URL parameters, and any long run of letters mixed with digits (a safety net)."""
+    if PASSWORD.search(text):
+        return WITHHELD
     # "Bearer ..." first: hiding `token: Bearer` would leave the credential after it bare.
     text = SECRET_LIKE.sub(HIDDEN, AUTH.sub(lambda m: m.group(1) + " " + HIDDEN, text))
     text = USERINFO.sub(lambda m: m.group(1) + HIDDEN, text)
@@ -337,15 +341,15 @@ def _chatgpt_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messa
         role = _text(author.get("role"))
         metadata = message.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
-        if role not in {"user", "assistant", "tool"} or metadata.get(
-            "is_visually_hidden_from_conversation"
-        ):
+        if role not in {"user", "assistant", "tool"}:
             continue
         # A tool's output, and the assistant's call that asked for it, are plumbing.
         plumbing = role == "tool" or (
             role == "assistant" and _text(message.get("recipient")) not in {"", "all"}
         )
         if plumbing and not with_tools:
+            continue
+        if metadata.get("is_visually_hidden_from_conversation") and not plumbing:
             continue
         text = _chatgpt_text(message.get("content"))
         if text:
@@ -540,6 +544,11 @@ def _stamp(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ") if value else ""
 
 
+def _exact(value: datetime | None) -> list[str]:
+    """The part of a second, when there is one: two exports can differ by less than that."""
+    return [f"updated_us: {value.microsecond}"] if value and value.microsecond else []
+
+
 SOURCE_LINE_RE = re.compile(rb"^source_(file|sha256): .*\n", re.MULTILINE)
 ROLE_TITLES = {"user": "User", "assistant": "Assistant", "tool": "Tool"}
 PROVIDER_TITLES = {"chatgpt": "ChatGPT", "claude": "Claude.ai"}
@@ -555,6 +564,7 @@ def render(conversation: Conversation) -> bytes:
         f"conversation_id: {json.dumps(conversation.id, ensure_ascii=False)}",
         f"created: {_stamp(conversation.created)}",
         f"updated: {_stamp(conversation.updated)}",
+        *_exact(conversation.updated),
         f"message_count: {len(conversation.messages)}",
         f"source_file: {json.dumps(conversation.source_name, ensure_ascii=False)}",
         f"source_sha256: {conversation.source_sha256}",
@@ -580,9 +590,13 @@ def render(conversation: Conversation) -> bytes:
 
 def is_older(conversation: Conversation, theirs: bytes) -> bool:
     """The store already holds a later state: an old export must not undo it."""
-    found = re.search(rb"^updated: (\S+)$", theirs.partition(b"\n# ")[0], re.MULTILINE)
-    ours = _stamp(conversation.updated).encode()
-    return bool(found and ours and ours < found.group(1))
+    head = theirs.partition(b"\n# ")[0]
+    found = re.search(rb"^updated: (\S+)$", head, re.MULTILINE)
+    exact = re.search(rb"^updated_us: (\d+)$", head, re.MULTILINE)
+    if not found or conversation.updated is None:
+        return False
+    ours = (_stamp(conversation.updated).encode(), conversation.updated.microsecond)
+    return ours < (found.group(1), int(exact.group(1)) if exact else 0)
 
 
 def same_text(ours: bytes, theirs: bytes) -> bool:

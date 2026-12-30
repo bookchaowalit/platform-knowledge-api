@@ -122,8 +122,8 @@ conversation id), with front matter (provider, conversation id, title, created, 
 count, export file and its sha256). ChatGPT threads follow the branch the app shows; private
 reasoning, tool calls and tool output are left out (`--with-tools` keeps the last two). A second
 run writes only what changed, with `if_version`, and finds a renamed conversation by its key, so
-there is never a duplicate. Text that looks like a key, token or password is replaced by
-`<hidden>` (the rules of the hub's session diary, which also hide long runs of letters mixed with
+there is never a duplicate. A message that gives a password
+(`password: ...`) is withheld whole; text that looks like a key or token is replaced by `<hidden>` (the rules of the hub's session diary, which also hide long runs of letters mixed with
 digits), and a conversation that names the company is left out and only counted
 (`--skip-pattern REGEX` leaves more out). No message text is printed.
 
