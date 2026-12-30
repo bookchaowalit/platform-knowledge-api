@@ -1392,8 +1392,9 @@ class PostgresStore(_Spaces):
                 with conn.transaction():
                     # The same lock as a write, so a concurrent put cannot interleave.
                     self._lock_path(conn, space, path)
+                    # `stale` again: another run may have indexed it before the lock.
+                    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- the tables come from the schema validated in __init__ and `stale` is built from constants; every value is a bound parameter
                     row = conn.execute(
-                        # `stale` again: another run may have indexed it before the lock.
                         f"SELECT d.version, d.media_type, d.content FROM {self._documents} d"
                         " WHERE d.space = %(space)s AND d.path = %(path)s" + stale,
                         {
