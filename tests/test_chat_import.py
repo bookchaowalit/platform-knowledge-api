@@ -545,3 +545,36 @@ def test_untitled_undated_and_idless_conversations_still_get_a_stable_path() -> 
     assert path.startswith("sessions/imported/claude/undated/undated-untitled-")
     assert path == chat_import.document_path(again, "sessions/imported")
     assert chat_import.slugify("  ราคา / Price?? 2025!  ") == "ราคา-price-2025"
+
+
+def test_a_quoted_password_with_spaces_goes_whole() -> None:
+    word = "correct horse " + "battery"
+    for text in (
+        f'password: "{word}" ok',
+        f"password='{word}' ok",
+        f'{{\\"password\\": \\"{word}\\"}} ok',
+    ):
+        hidden = chat_import.scrub(text)
+        assert "horse" not in hidden
+        assert "battery" not in hidden
+        assert hidden.endswith("ok")
+    assert "horse" not in chat_import.scrub(f'token = "{word}\nnext line')
+    assert "next line" in chat_import.scrub(f'token = "{word}\nnext line')
+
+
+def test_an_edit_of_a_source_line_inside_a_message_is_a_change() -> None:
+    head = b"---\nsource_file: a.zip\n---\n\n## You\n\n"
+    assert chat_import.same_text(
+        head + b"hi\n", head.replace(b"a.zip", b"b.zip") + b"hi\n"
+    )
+    assert not chat_import.same_text(
+        head + b"source_file: x\n", head + b"source_file: y\n"
+    )
+
+
+def test_claude_tool_calls_keep_arguments_and_answers() -> None:
+    tool = chat_import._claude_tool
+    call = {"name": "calendar", "input": {"day": "จันทร์"}}
+    assert tool("tool_use", call) == '[tool_use: calendar] {"day": "จันทร์"}'
+    answer = {"name": "calendar", "content": [{"type": "text", "text": "free"}]}
+    assert tool("tool_result", answer) == "[tool_result: calendar] free"

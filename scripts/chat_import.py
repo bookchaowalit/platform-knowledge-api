@@ -75,7 +75,9 @@ SECRET_LIKE = re.compile(
     r"|github_pat_\w{20,}|xox[abpr]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
     r"|(?i:[\"']?(?:password|passwd|รหัสผ่าน|token|secret|api[_ -]?key|access[_-]?key"
-    r"|client[_-]?secret)[\"']?\s*[:=]\s*)[\"']?[^\s\"',}]+)",
+    r"|client[_-]?secret)\\?[\"']?\s*[:=]\s*)"
+    # A quoted value goes whole, spaces and all; without a closing quote, the rest of the line.
+    r"(?:(?P<quote>\\?[\"'])(?:(?!(?P=quote))[^\n])*(?P=quote)?|[^\s\"',}]+))",
     re.DOTALL,
 )
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
@@ -351,6 +353,18 @@ def _chatgpt_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messa
     return messages
 
 
+def _claude_tool(kind: str, block: dict[str, Any]) -> str:
+    """A tool call with its arguments, or a tool's answer with its text."""
+    body = block.get("input") if kind == "tool_use" else block.get("content")
+    if kind == "tool_result" and isinstance(body, list):
+        texts = [_text(b.get("text")) for b in body if isinstance(b, dict)]
+        body = "\n".join(t for t in texts if t)
+    if body and not isinstance(body, str):
+        body = json.dumps(body, ensure_ascii=False)
+    mark = f"[{kind}: {_text(block.get('name')) or 'tool'}]"
+    return f"{mark} {body}" if body else mark
+
+
 def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Message]:
     messages = []
     for message in record["chat_messages"]:
@@ -370,7 +384,7 @@ def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messag
             if kind == "text":
                 said.append(_text(block.get("text")))
             elif kind in {"tool_use", "tool_result"} and with_tools:
-                tools.append(f"[{kind}: {_text(block.get('name')) or 'tool'}]")
+                tools.append(_claude_tool(kind, block))
             # "thinking" (private reasoning) and unknown block types are left out.
         text = "\n\n".join(p for p in [*said, *tools] if p)
         # Older exports carry the text only as a string on the message itself.
@@ -424,10 +438,14 @@ def parse_conversation(
     times = [m.time for m in messages if m.time]
     created = created or (min(times) if times else None)
     if not raw_id:
-        # No id in the record: the title and start time stand in, so a second run
-        # still finds the same document.
+        # No id in the record: the title, start time and first message stand in, so a
+        # second run still finds the same document.
         stamp = created.isoformat() if created else ""
-        raw_id = "noid-" + hashlib.sha256(f"{title}\n{stamp}".encode()).hexdigest()[:24]
+        first = messages[0].text if messages else ""
+        raw_id = (
+            "noid-"
+            + hashlib.sha256(f"{title}\n{stamp}\n{first}".encode()).hexdigest()[:24]
+        )
     # The company check reads the whole record (titles, text, attachments, tool
     # output), before any redaction and whatever is left out of the document.
     haystack = json.dumps(record, ensure_ascii=False)
@@ -541,7 +559,12 @@ def render(conversation: Conversation) -> bytes:
 def same_text(ours: bytes, theirs: bytes) -> bool:
     """Equal but for the lines that name the export file: a new export of a conversation
     nobody touched is not a change."""
-    return SOURCE_LINE_RE.sub(b"", ours) == SOURCE_LINE_RE.sub(b"", theirs)
+
+    def without_source(text: bytes) -> tuple[bytes, bytes]:
+        head, _, messages = text.partition(b"\n## ")
+        return SOURCE_LINE_RE.sub(b"", head), messages
+
+    return without_source(ours) == without_source(theirs)
 
 
 # ---------- writing ----------
