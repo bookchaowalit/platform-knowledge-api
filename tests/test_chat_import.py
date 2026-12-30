@@ -652,6 +652,7 @@ def test_passwords_in_markdown_labels_and_addresses_are_hidden() -> None:
         f"two, words {word}",
         f"|\n  first line\n  {word}\n",
         f">-\n    {word}",
+        f"|\n  first line\n\n  {word}\n",
     ):
         for name in (label, f"**{label}**", label.upper()):
             assert word not in chat_import.scrub(f"{name}: {value}"), value

@@ -79,9 +79,9 @@ SECRET_LIKE = re.compile(
     # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
     # the rest of the line. The quote itself may be escaped (JSON inside JSON).
     r"(?:(?P<quote>\\?[\"'`])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
-    # A YAML block (password: |) goes with its indented lines. A bare password may hold
+    # A YAML block (password: |) goes with its indented and blank lines. A bare password may hold
     # spaces and commas: the rest of its line goes. Other bare values end at a space.
-    r"|[|>][+-]?\d?[ \t]*\n(?:[ \t]+[^\n]*(?:\n|$))+"
+    r"|[|>][+-]?\d?[ \t]*\n(?:[ \t]+\S[^\n]*(?:\n|$)|[ \t]*\n)+"
     r"|(?(pw)[^\n]+|[^\s\"'}]+)))",
     re.DOTALL,
 )
