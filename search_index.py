@@ -46,9 +46,9 @@ SKIPPED_TEXT = frozenset({"text/csv"})
 # A Thai run (letters, vowels and tone marks: U+0E00-U+0E7F), or a run of other letters/digits.
 TERM_RE = re.compile(r"[฀-๿]+|[^\W_฀-๿]+")
 THAI_RE = re.compile(r"[฀-๿]")
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+HEADING_RE = re.compile(r"^(#{1,6})\s(.*)$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
-FRONT_TITLE_RE = re.compile(r"^title:\s*(.+?)\s*$", re.IGNORECASE)
+FRONT_TITLE_RE = re.compile(r"^title:(.*)$", re.IGNORECASE)
 SPACES_RE = re.compile(r"\s+")
 
 Key = tuple[str, int]  # (path, chunk number)
@@ -122,15 +122,23 @@ def query_ids(query: str) -> list[int]:
     return list(seen)
 
 
+def heading_of(line: str) -> tuple[int, str] | None:
+    """(level, title) of a Markdown heading that has a title. The spaces and closing ``#`` marks
+    are cut by hand: one pattern for all of it takes minutes on a line with a long run of spaces."""
+    match = HEADING_RE.match(line)
+    title = match.group(2).strip().rstrip("#").rstrip() if match else ""
+    return (len(match.group(1)), title) if match and title else None
+
+
 def title_of(path: str, text: str) -> str:
     """The first level-one heading or front-matter title, else the file name."""
     for line in text.splitlines()[:60]:
-        heading = HEADING_RE.match(line)
-        if heading and len(heading.group(1)) == 1 and heading.group(2):
-            return heading.group(2)[:MAX_TITLE]
+        heading = heading_of(line)
+        if heading and heading[0] == 1:
+            return heading[1][:MAX_TITLE]
         front = FRONT_TITLE_RE.match(line)
-        if front:
-            return front.group(1).strip("'\"")[:MAX_TITLE]
+        if front and front.group(1).strip():
+            return front.group(1).strip().strip("'\"")[:MAX_TITLE]
     name = path.rsplit("/", 1)[-1]
     return (name.rsplit(".", 1)[0] if "." in name else name)[:MAX_TITLE]
 
@@ -159,13 +167,13 @@ def _blocks(text: str) -> list[tuple[str, str]]:
         if fenced:
             lines.append(line)
             continue
-        match = HEADING_RE.match(line)
-        if match and match.group(2):
+        found = heading_of(line)
+        if found:
             flush()
-            level = len(match.group(1))
+            level = found[0]
             while trail and trail[-1][0] >= level:
                 trail.pop()
-            trail.append((level, match.group(2)))
+            trail.append(found)
             lines.append(line)
         elif not line.strip():
             flush()

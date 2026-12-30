@@ -378,6 +378,9 @@ def check_model(model: str) -> str:
     return model
 
 
+MAX_FLOAT32 = 3.4028234e38
+
+
 def check_embedding(embedding: Sequence[float]) -> tuple[float, ...]:
     invalid = StoreError(400, "invalid_embedding", "embedding is not a valid vector")
     if (
@@ -389,8 +392,12 @@ def check_embedding(embedding: Sequence[float]) -> tuple[float, ...]:
     for value in embedding:
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise invalid
-        number = float(value)
-        if not math.isfinite(number):
+        try:
+            number = float(value)
+        except OverflowError:
+            raise invalid from None
+        # pgvector keeps 32-bit floats; `not <=` refuses NaN too.
+        if not abs(number) <= MAX_FLOAT32:
             raise invalid
         values.append(number)
     if not any(values):
@@ -1386,9 +1393,14 @@ class PostgresStore(_Spaces):
                     # The same lock as a write, so a concurrent put cannot interleave.
                     self._lock_path(conn, space, path)
                     row = conn.execute(
-                        f"SELECT version, media_type, content FROM {self._documents}"
-                        " WHERE space = %s AND path = %s",
-                        (space, path),
+                        # `stale` again: another run may have indexed it before the lock.
+                        f"SELECT d.version, d.media_type, d.content FROM {self._documents} d"
+                        " WHERE d.space = %(space)s AND d.path = %(path)s" + stale,
+                        {
+                            "space": space,
+                            "path": path,
+                            "chunker": si.CHUNKER_VERSION,
+                        },
                     ).fetchone()
                     if row is not None:
                         self._write_index(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import search_index as si
 
 
@@ -168,3 +170,14 @@ def test_cosine_and_the_vector_literal() -> None:
         == "Title\nTitle > Part\nbody"
     )
     assert si.embedding_text("Title", "Title", "body") == "Title\nbody"
+
+
+def test_headings_lose_closing_marks_and_a_long_run_of_spaces_stays_fast() -> None:
+    assert si.heading_of("##  Backups ##  ") == (2, "Backups")
+    assert si.heading_of("# ") is None
+    assert si.heading_of("#tag") is None
+    started = time.monotonic()
+    line = "# a" + " " * 200_000 + "b"
+    assert si.heading_of(line) == (1, line[2:])
+    assert si.title_of("a.md", "title:" + " " * 200_000 + "x\ny") == "x"
+    assert time.monotonic() - started < 2
