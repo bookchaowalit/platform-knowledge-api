@@ -589,3 +589,46 @@ def test_an_escaped_quote_does_not_end_a_password() -> None:
         assert "horse" not in hidden
         assert "battery" not in hidden
         assert hidden.endswith("ok")
+
+
+def test_a_bearer_value_after_a_key_name_is_hidden() -> None:
+    word = "opaque-" + "credential"
+    assert word not in chat_import.scrub(f"access_token: Bearer {word}")
+
+
+def test_skip_pattern_sees_the_lines_of_a_message(tmp_path: Path) -> None:
+    import re
+
+    record = claude_conversation()
+    record["chat_messages"][0]["text"] = "first\nConfidential\nlast"
+    export = tmp_path / "conversations.json"
+    export.write_text(json.dumps([record]), encoding="utf-8")
+    (conversation,) = load(export, skip=re.compile(r"(?m)^Confidential$"))
+    assert conversation.company is True
+
+
+def test_an_older_export_does_not_undo_a_newer_one(
+    tmp_path: Path, client: store_sync.StoreClient
+) -> None:
+    export = tmp_path / "conversations.json"
+    newer = claude_conversation(updated_at="2025-05-02T00:00:00Z", name="Newer")
+    older = claude_conversation(updated_at="2025-05-01T00:00:00Z", name="Older")
+    for record in (newer, older):
+        export.write_text(json.dumps([record]), encoding="utf-8")
+        report = chat_import.run_import(client, SPACE, load(export))
+    assert report.unchanged == 1
+    ((path, _),) = stored(client).items()
+    assert b"# Newer" in client.get(SPACE, path)
+
+
+def test_old_text_stays_beside_tool_blocks_and_bad_characters_do_not_stop_the_run(
+    tmp_path: Path,
+) -> None:
+    record = claude_conversation()
+    record["chat_messages"][1]["content"] = [{"type": "tool_use", "name": "calendar"}]
+    record["chat_messages"][1]["text"] = "Old text \ud800"
+    export = tmp_path / "conversations.json"
+    export.write_text(json.dumps([record]), encoding="utf-8")
+    (conversation,) = load(export, with_tools=True)
+    body = chat_import.render(conversation).decode()
+    assert "Old text ?\n\n[tool_use: calendar]" in body

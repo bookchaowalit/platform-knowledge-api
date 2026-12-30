@@ -99,7 +99,8 @@ def _mixed(run: str) -> bool:
 def scrub(text: str) -> str:
     """Hide what looks like a key or password: known key shapes, ``Bearer ...``, secret
     URL parameters, and any long run of letters mixed with digits (a safety net)."""
-    text = AUTH.sub(lambda m: m.group(1) + " " + HIDDEN, SECRET_LIKE.sub(HIDDEN, text))
+    # "Bearer ..." first: hiding `token: Bearer` would leave the credential after it bare.
+    text = SECRET_LIKE.sub(HIDDEN, AUTH.sub(lambda m: m.group(1) + " " + HIDDEN, text))
     text = QUERY.sub(lambda m: m.group(1) + HIDDEN, text)
     parts = re.split(r"(https?://\S+)", text)
     text = "".join(
@@ -377,6 +378,7 @@ def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messag
         if role is None:
             continue
         parts: list[str] = []  # in the order they were said and done
+        said = False
         blocks = message.get("content")
         for block in blocks if isinstance(blocks, list) else []:
             if not isinstance(block, dict):
@@ -384,12 +386,14 @@ def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messag
             kind = block.get("type")
             if kind == "text":
                 parts.append(_text(block.get("text")))
+                said = said or bool(parts[-1])
             elif kind in {"tool_use", "tool_result"} and with_tools:
                 parts.append(_claude_tool(kind, block))
             # "thinking" (private reasoning) and unknown block types are left out.
         text = "\n\n".join(p for p in parts if p)
-        # Older exports carry the text only as a string on the message itself.
-        text = text or _text(message.get("text"))
+        if not said:
+            # Older exports carry the text only as a string on the message itself.
+            text = "\n\n".join(p for p in [_text(message.get("text")), text] if p)
         names: list[str] = []
         for key in ("attachments", "files"):
             listed = message.get(key)
@@ -405,6 +409,14 @@ def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messag
         if text:
             messages.append(Message(role, text, _time(message.get("created_at"))))
     return messages
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _strings(item)
 
 
 def parse_conversation(
@@ -450,7 +462,10 @@ def parse_conversation(
     # The company check reads the whole record (titles, text, attachments, tool
     # output), before any redaction and whatever is left out of the document.
     haystack = json.dumps(record, ensure_ascii=False)
-    company = bool(COMPANY_RE.search(haystack) or (skip and skip.search(haystack)))
+    company = bool(COMPANY_RE.search(haystack)) or bool(
+        # The owner's pattern sees the raw texts too: in JSON a line break is `\\n`.
+        skip and (skip.search(haystack) or any(map(skip.search, _strings(record))))
+    )
     return Conversation(
         kind,
         raw_id,
@@ -554,7 +569,14 @@ def render(conversation: Conversation) -> bytes:
         if message.time:
             heading += f" ({message.time.strftime('%Y-%m-%d %H:%M')} UTC)"
         lines += [f"## {heading}", "", message.text, ""]
-    return "\n".join(lines).encode("utf-8")
+    return "\n".join(lines).encode("utf-8", "replace")
+
+
+def is_older(conversation: Conversation, theirs: bytes) -> bool:
+    """The store already holds a later state: an old export must not undo it."""
+    found = re.search(rb"^updated: (\S+)$", theirs.partition(b"\n# ")[0], re.MULTILINE)
+    ours = _stamp(conversation.updated).encode()
+    return bool(found and ours and ours < found.group(1))
 
 
 def same_text(ours: bytes, theirs: bytes) -> bool:
@@ -634,13 +656,11 @@ def run_import(
                 report.unchanged += 1
                 continue
             try:
-                if (
-                    current is not None
-                    and client is not None
-                    and same_text(content, client.get(space, path))
-                ):
-                    report.unchanged += 1
-                    continue
+                if current is not None and client is not None:
+                    theirs = client.get(space, path)
+                    if same_text(content, theirs) or is_older(conversation, theirs):
+                        report.unchanged += 1
+                        continue
                 if not dry_run and client is not None:
                     client.put(
                         space,
