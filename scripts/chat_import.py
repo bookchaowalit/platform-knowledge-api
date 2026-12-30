@@ -82,20 +82,22 @@ SECRET_LIKE = re.compile(
 # (quotes, YAML blocks, code fences, the next line, a command-line flag). So a message
 # with the name of a secret and a value after it is withheld whole, even when it turns out
 # to be harmless ("To reset your password: open Settings"): losing a message costs less
-# than storing a password. "?password=" in an address is left to QUERY.
+# than storing a password. An address with such a parameter counts too.
 SECRET_NAME = (
     r"(?:pass(?:word|wd|phrase|code)|pwd|รหัสผ่าน|พาสเวิร์ด|secret|credential"
     r"|api[_ -]?key|access[_ -]?key|private[_ -]?key|token(?![a-rt-z]|s\b))"
 )
 GIVES_A_SECRET = re.compile(
-    rf"(?i)(?<![?&]){SECRET_NAME}[\w-]{{0,60}}[\\\"'`*_)\]]{{0,8}}\s{{0,20}}(?:[:=|\uff1a]|\bis\b|คือ)"
+    rf"(?i){SECRET_NAME}[\w-]{{0,60}}[\\\"'`*_)\]]{{0,8}}\s{{0,20}}(?:[:=|\uff1a]|\bis\b|คือ)"
     rf"|--[\w-]{{0,30}}{SECRET_NAME}[\w-]{{0,30}}\s+\S"
     r"|\b(?:mysql|mysqldump|mariadb|sshpass)\b[^\n]{0,200}\s-p\s?\S|\bidentified\s+by\b"
 )
 WITHHELD = "<hidden: a password or key was written here>"
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
 # The password in an address: postgresql://user:password@host (it may hold a bare "@").
-USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/]+(?=@)", re.IGNORECASE)
+USERINFO = re.compile(
+    r"(\b[a-z][a-z0-9+.-]{0,30}://[^\s:/@]*:)[^\s/]+(?=@)", re.IGNORECASE
+)
 QUERY = re.compile(
     r"(?i)([?&#](?:code|token|access_token|id_token|key|apikey|api_key|sig|signature"
     r"|secret|auth|password|x-amz-[a-z-]+)=)[^&\s#]+"

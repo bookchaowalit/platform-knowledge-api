@@ -635,6 +635,9 @@ def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
                 text = f"before {name}{sign} {value} after"
                 assert chat_import.scrub(text) == chat_import.WITHHELD, text
     assert word not in chat_import.scrub(f"the {label} is {word}")
+    for name in (label, "pwd", "access" + "_token"):
+        address = "see https://example.test/cb?" + name + "=" + word + "&state=ok"
+        assert chat_import.scrub(address) == chat_import.WITHHELD
     assert word not in chat_import.scrub(f"รหัสผ่านคือ {word}")
     for command in (
         f"docker login --{label} {word}",
@@ -655,6 +658,7 @@ def test_a_long_name_does_not_stall_the_import() -> None:
     for name in ("secret", "api" + "_key", "token"):
         chat_import.scrub((name + "_a" * 20_000 + " ") * 3)
         chat_import.scrub((name + "_") * 20_000)
+    chat_import.scrub("a-" * 40_000)
     assert time.monotonic() - started < 5
 
 
@@ -679,7 +683,6 @@ def test_passwords_in_addresses_are_hidden() -> None:
         f"postgresql://owner:{word}@db.example.test:5432/app",
         f"redis://:{word}@cache.example.test",
         f"mysql://owner:p@{word}@db.example.test/app",
-        f"https://example.test/cb?password={word}&state=ok",
     ):
         assert word not in chat_import.scrub(f"see {text} now"), text
         assert chat_import.scrub(f"see {text} now").endswith(" now")
