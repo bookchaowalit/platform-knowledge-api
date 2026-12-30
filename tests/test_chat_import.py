@@ -644,6 +644,8 @@ def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
     for command in (
         f"docker login --{label} {word}",
         f"sshpass -p {word} ssh host",
+        f"<db><{label}>{word}</{label}></db>",
+        f"machine host login me {label} {word}",
         f"mysql -u me -p{word} shop",
         f"CREATE USER me IDENTIFIED BY '{word}'",
     ):

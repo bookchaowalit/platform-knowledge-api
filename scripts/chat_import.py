@@ -92,6 +92,9 @@ GIVES_A_SECRET = re.compile(
     rf"(?i){SECRET_NAME}(?:[^\n:=|\uff1a]{{0,80}}[:=|\uff1a]|\s{{1,20}}[:=|\uff1a]|[^\n]{{0,20}}(?:\bis\b|คือ))"
     rf"|--[\w-]{{0,30}}{SECRET_NAME}[\w-]{{0,30}}\s+\S"
     r"|\b(?:mysql|mysqldump|mariadb|sshpass)\b[^\n]{0,200}\s-p\s?\S|\bidentified\s+by\b"
+    # XML (<password>...) and .netrc (login me password ...).
+    rf"|<[\w:.-]{{0,40}}{SECRET_NAME}[^<>\n]{{0,80}}>\s*[^\s<]"
+    r"|\blogin\s+\S{1,200}\s+password\s+\S"
 )
 WITHHELD = "<hidden: a password or key was written here>"
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
