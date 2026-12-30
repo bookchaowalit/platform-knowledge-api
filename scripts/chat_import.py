@@ -63,7 +63,7 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 SOURCE_NAME_RE = re.compile(r"^conversations(-\d+)?\.json$")
 KEY_LENGTH = 12
 KEY_RE = re.compile(rf"-([0-9a-f]{{{KEY_LENGTH}}})\.md$")
-OWN_PATH_RE = re.compile(r"^(\d{4}|undated)/(\d{4}-\d\d-\d\d|undated)-[^/]+$")
+OWN_PATH_RE = re.compile(r"^(?:(\d{4})/\1-\d\d-\d\d|undated/undated)-[^/]+$")
 SLUG_LENGTH = 60
 
 # The company whose work and data never reach personal systems: the names the hub's
@@ -806,6 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"chat_import: {message}", file=sys.stderr)
         return 1
     client: store_sync.StoreClient | None = None
+    refused = False
     try:
         client = store_sync.connect()
     except store_sync.SyncError as exc:
@@ -820,9 +821,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"chat_import: {exc}", file=sys.stderr)
         if not args.dry_run:
             return 1
-        client = None  # the store does not answer: plan without it
+        client, refused = None, True  # still show the plan, without the store
         report = run_import(None, args.space, items, prefix=prefix, dry_run=True)
     print_report(report, dry_run=args.dry_run, offline=client is None)
+    if refused:
+        return 1  # the plan is shown, but the store did not take the request
     return 3 if report.failed else 0
 
 

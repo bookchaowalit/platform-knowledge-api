@@ -716,6 +716,8 @@ def test_a_copy_in_another_folder_is_not_overwritten() -> None:
     found = chat_import.existing_by_key({backup: {}, ours: {}}, folder)
     assert found == {"0123456789ab": ours}
     assert chat_import.existing_by_key({backup: {}}, folder) == {}
+    other_year = f"{folder}/2024/{name}"
+    assert chat_import.existing_by_key({other_year: {}}, folder) == {}
 
 
 def test_idless_conversations_that_differ_later_are_both_kept() -> None:
@@ -753,7 +755,7 @@ def test_dry_run_plans_when_the_store_does_not_answer(
     monkeypatch.setattr(client, "list_all", down)
     monkeypatch.setattr(store_sync, "connect", lambda: client)
 
-    assert chat_import.main([str(export), "--dry-run"]) == 0
+    assert chat_import.main([str(export), "--dry-run"]) == 1
     printed = capsys.readouterr()
     assert "The store was not read" in printed.out
     assert "New, would be written: 1" in printed.out
