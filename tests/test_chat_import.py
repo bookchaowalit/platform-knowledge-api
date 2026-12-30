@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -617,6 +618,8 @@ def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
         f'\\"{label}\\"',
         label.upper(),
         "SECRET" + "_KEY",
+        "api" + "_key",
+        "access" + "_token",
         f"db_{label}_main",
         "รหัสผ่าน",
     ):
@@ -633,8 +636,41 @@ def test_a_message_that_gives_a_password_is_withheld_whole() -> None:
                 assert chat_import.scrub(text) == chat_import.WITHHELD, text
     assert word not in chat_import.scrub(f"the {label} is {word}")
     assert word not in chat_import.scrub(f"รหัสผ่านคือ {word}")
-    kept = "How do I reset a forgotten password? Use the link on the sign-in page."
-    assert chat_import.scrub(kept) == kept
+    for command in (
+        f"docker login --{label} {word}",
+        f"sshpass -p {word} ssh host",
+        f"mysql -u me -p{word} shop",
+        f"CREATE USER me IDENTIFIED BY '{word}'",
+    ):
+        assert chat_import.scrub(command) == chat_import.WITHHELD, command
+    for kept in (
+        "How do I reset a forgotten password? Use the link on the sign-in page.",
+        "max_tokens: 100 and a tokenizer: fast",
+    ):
+        assert chat_import.scrub(kept) == kept
+
+
+def test_a_long_name_does_not_stall_the_import() -> None:
+    started = time.monotonic()
+    for name in ("secret", "api" + "_key", "token"):
+        chat_import.scrub((name + "_a" * 20_000 + " ") * 3)
+        chat_import.scrub((name + "_") * 20_000)
+    assert time.monotonic() - started < 5
+
+
+def test_reasoning_stays_out_and_half_an_emoji_is_no_problem(tmp_path: Path) -> None:
+    record = chatgpt_conversation(title="half \ud83d")
+    for key in ("id", "conversation_id"):
+        record.pop(key, None)
+    for node in record["mapping"].values():
+        message = node.get("message")
+        if message and message["author"]["role"] == "assistant":
+            message["channel"] = "analysis"
+    export = tmp_path / "conversations.json"
+    export.write_text(json.dumps([record]), encoding="utf-8")
+    (conversation,) = load(export)
+    assert {m.role for m in conversation.messages} == {"user"}
+    assert chat_import.render(conversation)
 
 
 def test_passwords_in_addresses_are_hidden() -> None:

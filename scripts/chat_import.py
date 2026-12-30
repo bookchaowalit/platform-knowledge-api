@@ -18,8 +18,9 @@ when its text differs from the store's, with the version just read as ``if_versi
 document somebody changed in the meantime is refused, never overwritten.
 
 Before anything is written, text that looks like a key or token is replaced by ``<hidden>``,
-a message that gives a password ("password: ...") is withheld whole, and a conversation that names the company (NexaTech and the names the owner's
-guard blocks) is left out; only their number is printed. ``--dry-run`` prints the counts
+a message that names a secret and gives it ("password: ...", "api_key = ...") is withheld
+whole, and a conversation that names the company (NexaTech and the names the owner's guard
+blocks) is left out; only their number is printed. ``--dry-run`` prints the counts
 and the paths, and writes nothing. No message text is printed in either mode.
 Run one import at a time: two at once can write a renamed conversation twice.
 
@@ -74,19 +75,24 @@ COMPANY_RE = re.compile(
 SECRET_LIKE = re.compile(
     r"(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+|sk-[\w-]{16,}|gh[pousr]_\w{20,}"
     r"|github_pat_\w{20,}|xox[abpr]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|(?i:[\"']?(?:token|api[_ -]?key|access[_-]?key)(?:[_-]\w+)*\\?[\"']?[*_`]*\s*[:=][*_]*\s*[*_]*)"
-    r"(?:(?P<quote>\\?[\"'`])(?:(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?|[^\s\"'}]+))",
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$))",
     re.DOTALL,
 )
 # A password has no shape of its own, and people write it in too many ways to cut it out
-# (quotes, YAML blocks, code fences, the next line). So a message that gives one is
-# withheld whole. "?password=" in an address is left to QUERY.
-PASSWORD = re.compile(
-    r"(?i)(?<![?&])(?:pass(?:word|wd|phrase|code)|pwd|รหัสผ่าน|พาสเวิร์ด|secret)s?(?:[_-]\w+)*"
-    r"\\*[\"'`*_)\]]*\s*(?:[:=|\uff1a]|\bis\b|คือ)"
+# (quotes, YAML blocks, code fences, the next line, a command-line flag). So a message
+# with the name of a secret and a value after it is withheld whole, even when it turns out
+# to be harmless ("To reset your password: open Settings"): losing a message costs less
+# than storing a password. "?password=" in an address is left to QUERY.
+SECRET_NAME = (
+    r"(?:pass(?:word|wd|phrase|code)|pwd|รหัสผ่าน|พาสเวิร์ด|secret|credential"
+    r"|api[_ -]?key|access[_ -]?key|private[_ -]?key|token(?![a-rt-z]|s\b))"
 )
-WITHHELD = "<hidden: a password was written here>"
+GIVES_A_SECRET = re.compile(
+    rf"(?i)(?<![?&]){SECRET_NAME}[\w-]{{0,60}}[\\\"'`*_)\]]{{0,8}}\s{{0,20}}(?:[:=|\uff1a]|\bis\b|คือ)"
+    rf"|--[\w-]{{0,30}}{SECRET_NAME}[\w-]{{0,30}}\s+\S"
+    r"|\b(?:mysql|mysqldump|mariadb|sshpass)\b[^\n]{0,200}\s-p\s?\S|\bidentified\s+by\b"
+)
+WITHHELD = "<hidden: a password or key was written here>"
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
 # The password in an address: postgresql://user:password@host (it may hold a bare "@").
 USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/]+(?=@)", re.IGNORECASE)
@@ -104,9 +110,11 @@ def _mixed(run: str) -> bool:
 
 
 def scrub(text: str) -> str:
-    """Hide what looks like a key; a text that gives a password goes whole. Known key shapes, ``Bearer ...``, secret
-    URL parameters, and any long run of letters mixed with digits (a safety net)."""
-    if PASSWORD.search(text):
+    """Hide what looks like a key; a text that names a secret and gives it goes whole.
+    Else: known key shapes, ``Bearer ...``, secret URL parameters, and any long run of letters mixed with digits (a safety net)."""
+    # A lone half of an emoji, which JSON can hold, cannot be stored.
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    if GIVES_A_SECRET.search(text):
         return WITHHELD
     # "Bearer ..." first: hiding `token: Bearer` would leave the credential after it bare.
     text = SECRET_LIKE.sub(HIDDEN, AUTH.sub(lambda m: m.group(1) + " " + HIDDEN, text))
@@ -260,7 +268,9 @@ def _time(value: Any) -> datetime | None:
 
 
 def _text(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    return value.encode("utf-8", "replace").decode("utf-8").strip()
 
 
 # ChatGPT content types that are not part of what was said: the user's custom
@@ -349,7 +359,11 @@ def _chatgpt_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messa
         )
         if plumbing and not with_tools:
             continue
-        if metadata.get("is_visually_hidden_from_conversation") and not plumbing:
+        # Private reasoning has a channel of its own; what the app shows has none, or these.
+        shown = _text(message.get("channel")) in {"", "final", "commentary"}
+        if not plumbing and (
+            not shown or metadata.get("is_visually_hidden_from_conversation")
+        ):
             continue
         text = _chatgpt_text(message.get("content"))
         if text:
@@ -467,7 +481,9 @@ def parse_conversation(
         first = messages[0].text if messages else ""
         raw_id = (
             "noid-"
-            + hashlib.sha256(f"{title}\n{stamp}\n{first}".encode()).hexdigest()[:24]
+            + hashlib.sha256(
+                f"{title}\n{stamp}\n{first}".encode("utf-8", "replace")
+            ).hexdigest()[:24]
         )
     # The company check reads the whole record (titles, text, attachments, tool
     # output), before any redaction and whatever is left out of the document.
