@@ -77,11 +77,11 @@ SECRET_LIKE = re.compile(
     r"|(?i:[\"']?(?:(?P<pw>(?<![?&])(?:password|passwd|รหัสผ่าน))|token|secret|api[_ -]?key|access[_-]?key"
     r"|client[_-]?secret)\\?[\"']?[*_`]*\s*[:=][*_]*\s*[*_]*)"  # also **Password:** `x y`
     # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
-    # the rest of the line. The quote itself may be escaped (JSON inside JSON).
-    r"(?:(?P<quote>\\?[\"'`])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
+    # the rest of the line and the indented lines under it (YAML). The quote itself may be escaped (JSON inside JSON).
+    r"(?:(?P<quote>\\?[\"'`])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]|\n(?=[ \t]+\S)))*(?P=quote)?"
     # A YAML block (password: |) goes with its indented and blank lines. A bare password may hold
     # spaces and commas: the rest of its line goes. Other bare values end at a space.
-    r"|[|>][+-]?\d?[ \t]*\n(?:[ \t]+\S[^\n]*(?:\n|$)|[ \t]*\n)+"
+    r"|[|>][+-]?\d?[+-]?[ \t]*\n(?:[ \t]+\S[^\n]*(?:\n|$)|[ \t]*\n)+"
     r"|(?(pw)[^\n]+|[^\s\"'}]+)))",
     re.DOTALL,
 )
