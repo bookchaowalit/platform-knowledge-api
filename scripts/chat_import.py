@@ -30,6 +30,7 @@ Tokens are minted as in ``store_sync.py``.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import re
@@ -62,6 +63,7 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 SOURCE_NAME_RE = re.compile(r"^conversations(-\d+)?\.json$")
 KEY_LENGTH = 12
 KEY_RE = re.compile(rf"-([0-9a-f]{{{KEY_LENGTH}}})\.md$")
+OWN_PATH_RE = re.compile(r"^(?:(\d{4})/\1-\d\d-\d\d|undated/undated)-[^/]+$")
 SLUG_LENGTH = 60
 
 # The company whose work and data never reach personal systems: the names the hub's
@@ -89,7 +91,7 @@ SECRET_NAME = (
 )
 GIVES_A_SECRET = re.compile(
     # The sign may come later on the line: "password (temporary): ...", "**Password** = ...".
-    rf"(?i){SECRET_NAME}(?:[^\n:=|\uff1a]{{0,80}}[:=|\uff1a]|\s{{1,20}}[:=|\uff1a]|[^\n]{{0,20}}(?:\bis\b|คือ))"
+    rf"(?i){SECRET_NAME}(?:[^\n:=|\uff1a]{{0,80}}[:=|\uff1a]|\s{{1,20}}[:=|\uff1a]|[^\n]{{0,80}}(?:\bis\b|คือ))"
     rf"|--[\w-]{{0,30}}{SECRET_NAME}[\w-]{{0,30}}\s+\S"
     r"|\b(?:mysql|mysqldump|mariadb|sshpass)\b[^\n]{0,200}\s-p\s?\S|\bidentified\s+by\b"
     # XML (<password>...) and .netrc (login me password ...).
@@ -166,6 +168,7 @@ class Conversation:
     source_name: str
     source_sha256: str
     company: bool
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True)
@@ -207,8 +210,11 @@ def _parse(name: str, raw: bytes) -> Source:
 def read_sources(export: Path) -> list[Source]:
     """Every conversations file of a zip, a folder or one JSON file, in name order."""
     if export.is_dir():
+        # Subfolders too, as in a zip: an unpacked export may keep them.
         files = sorted(
-            p for p in export.iterdir() if p.is_file() and SOURCE_NAME_RE.match(p.name)
+            p
+            for p in export.rglob("conversations*.json")
+            if p.is_file() and SOURCE_NAME_RE.match(p.name)
         )
         if not files:
             raise ImportError_("no conversations.json in that folder")
@@ -511,6 +517,14 @@ def parse_conversation(
     )
 
 
+def _continues(one: Conversation, other: Conversation) -> bool:
+    """One is the other, or the other with more messages after it."""
+    return all(
+        (a.role, a.text) == (b.role, b.text)
+        for a, b in zip(one.messages, other.messages, strict=False)
+    )
+
+
 def conversations(
     sources: Iterable[Source],
     *,
@@ -529,6 +543,12 @@ def conversations(
                 continue
             key = (found.provider, found.id)
             old = latest.get(key)
+            if old and found.id.startswith("noid-") and not _continues(old, found):
+                # Same title, start and first message, but another conversation: nothing
+                # tells them apart in a later export, so neither is written.
+                old = latest[key] = dataclasses.replace(old, ambiguous=True)
+            if old and old.ambiguous:
+                continue
             floor = datetime.min.replace(tzinfo=UTC)
             if old is None or (found.updated or floor) >= (old.updated or floor):
                 latest[key] = found
@@ -637,12 +657,13 @@ def same_text(ours: bytes, theirs: bytes) -> bool:
 # ---------- writing ----------
 
 
-def existing_by_key(listing: dict[str, dict[str, Any]]) -> dict[str, str]:
-    """key -> path of the documents already imported (the first path wins)."""
+def existing_by_key(listing: dict[str, dict[str, Any]], folder: str) -> dict[str, str]:
+    """key -> path of the documents already imported (the first path wins). Only paths
+    as ``document_path`` makes them: a copy kept in another folder is not ours to change."""
     found: dict[str, str] = {}
     for path in sorted(listing):
         match = KEY_RE.search(path)
-        if match:
+        if match and OWN_PATH_RE.match(path.removeprefix(f"{folder}/")):
             found.setdefault(match.group(1), path)
     return found
 
@@ -671,7 +692,7 @@ def run_import(
             if client is not None
             else {}
         )
-        known = existing_by_key(listing)
+        known = existing_by_key(listing, f"{prefix}/{provider}")
         claimed: dict[str, str] = {}
         for conversation in sorted(
             batch, key=lambda c: (_stamp(c.created), conversation_key(c))
@@ -683,6 +704,11 @@ def run_import(
                 report.empty += 1
                 continue
             key = conversation_key(conversation)
+            if conversation.ambiguous:
+                report.failed.append(
+                    f"conversations without an id look alike, key {key}"
+                )
+                continue
             if claimed.setdefault(key, conversation.id) != conversation.id:
                 report.failed.append(f"two conversations share the key {key}")
                 continue
@@ -785,6 +811,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"chat_import: {message}", file=sys.stderr)
         return 1
     client: store_sync.StoreClient | None = None
+    refused = False
     try:
         client = store_sync.connect()
     except store_sync.SyncError as exc:
@@ -797,8 +824,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     except store_sync.SyncError as exc:
         print(f"chat_import: {exc}", file=sys.stderr)
-        return 1
+        if not args.dry_run:
+            return 1
+        client, refused = None, True  # still show the plan, without the store
+        report = run_import(None, args.space, items, prefix=prefix, dry_run=True)
     print_report(report, dry_run=args.dry_run, offline=client is None)
+    if refused:
+        return 1  # the plan is shown, but the store did not take the request
     return 3 if report.failed else 0
 
 

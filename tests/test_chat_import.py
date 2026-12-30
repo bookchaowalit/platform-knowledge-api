@@ -692,3 +692,81 @@ def test_passwords_in_addresses_are_hidden() -> None:
         assert chat_import.scrub(f"see {text} now").endswith(" now")
     plain = "see https://example.test:8080/a and http://localhost:3000"
     assert chat_import.scrub(plain) == plain
+
+
+def test_a_password_after_a_longer_phrase_is_withheld() -> None:
+    word = "hunter" + "two"
+    text = f"The {'pass' + 'word'} for the new staging database is {word}"
+    assert chat_import.scrub(text) == chat_import.WITHHELD
+
+
+def test_a_folder_is_searched_as_deep_as_a_zip(tmp_path: Path) -> None:
+    inner = tmp_path / "export" / "data"
+    inner.mkdir(parents=True)
+    (inner / "conversations.json").write_text(
+        json.dumps([claude_conversation()]), encoding="utf-8"
+    )
+    assert len(chat_import.read_sources(tmp_path / "export")) == 1
+
+
+def test_a_copy_in_another_folder_is_not_overwritten() -> None:
+    folder = "sessions/imported/claude"
+    name = "2025-01-02-plan-0123456789ab.md"
+    backup, ours = f"{folder}/a-backup/{name}", f"{folder}/2025/{name}"
+    found = chat_import.existing_by_key({backup: {}, ours: {}}, folder)
+    assert found == {"0123456789ab": ours}
+    assert chat_import.existing_by_key({backup: {}}, folder) == {}
+    other_year = f"{folder}/2024/{name}"
+    assert chat_import.existing_by_key({other_year: {}}, folder) == {}
+
+
+def test_idless_conversations_that_look_alike_are_reported_not_written(
+    client: store_sync.StoreClient,
+) -> None:
+    def record(*texts: str) -> dict[str, Any]:
+        return {
+            "chat_messages": [
+                {"sender": "human", "content": [{"type": "text", "text": text}]}
+                for text in texts
+            ]
+        }
+
+    def read(*records: dict[str, Any]) -> list[chat_import.Conversation]:
+        source = chat_import.Source("conversations.json", "0" * 64, list(records))
+        return chat_import.conversations([source])
+
+    # The same conversation with more messages is one document.
+    grown = read(record("hi"), record("hi", "one"))
+    assert [len(c.messages) for c in grown] == [2]
+    assert len(chat_import.run_import(client, SPACE, grown).new) == 1
+    before = stored(client)
+
+    one, two = record("hi", "one"), record("hi", "two")
+    for records in ((one, two), (two, one), (one, two, one)):
+        report = chat_import.run_import(client, SPACE, read(*records))
+        assert len(report.failed) == 1
+        assert (report.new, report.changed) == ([], [])
+    assert stored(client) == before
+
+
+def test_dry_run_plans_when_the_store_does_not_answer(
+    tmp_path: Path,
+    client: store_sync.StoreClient,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    export = tmp_path / "conversations.json"
+    export.write_text(json.dumps([claude_conversation()]), encoding="utf-8")
+
+    def down(*_: Any) -> dict[str, Any]:
+        raise store_sync.SyncError("the store does not answer")
+
+    monkeypatch.setattr(client, "list_all", down)
+    monkeypatch.setattr(store_sync, "connect", lambda: client)
+
+    assert chat_import.main([str(export), "--dry-run"]) == 1
+    printed = capsys.readouterr()
+    assert "The store was not read" in printed.out
+    assert "New, would be written: 1" in printed.out
+    assert "does not answer" in printed.err
+    assert chat_import.main([str(export)]) == 1
