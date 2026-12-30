@@ -191,6 +191,18 @@ def test_migration_grants_the_runtime_role_data_access_only(
             (role,),
         ).fetchall()
     assert {r[0] for r in rows} == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+    # SPEC-004: the same data grants on the search index tables, which the migration created.
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        index = conn.execute(
+            "SELECT table_name, privilege_type FROM information_schema.role_table_grants"
+            " WHERE grantee = %s AND table_name IN ('store_chunks', 'store_index_state')",
+            (role,),
+        ).fetchall()
+    assert {(t, p) for t, p in index} == {
+        (table, grant)
+        for table in ("store_chunks", "store_index_state")
+        for grant in ("SELECT", "INSERT", "UPDATE", "DELETE")
+    }
     with pytest.raises(SystemExit):
         store_migrate.main(["--runtime-role", "Bad-Role"])
     monkeypatch.delenv("KNOWLEDGE_STORE_OWNER_DATABASE_URL")

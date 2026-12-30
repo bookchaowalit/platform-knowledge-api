@@ -14,13 +14,16 @@
 | GET | `/api/v1/store/history?space=&path=` | `knowledge:read` | all versions | 404 |
 | PUT | `/api/v1/store/document?space=&path=` | `knowledge:write` | create/update | 409 version_conflict, 413, 411, 400 |
 | DELETE | `/api/v1/store/document?space=&path=[&if_version=]` | `knowledge:write` | delete, history kept | 404, 409 |
+| POST | `/api/v1/store/search?space=` | `knowledge:read` | search by meaning and keyword (SPEC-004) | 400, 503 search_unavailable |
+| GET | `/api/v1/store/index?space=`, `/api/v1/store/index/pending?space=&model=` | `knowledge:read` | index counts, chunks with no vector | 503 search_unavailable |
+| PUT | `/api/v1/store/index/documents?space=`, `/api/v1/store/index/embeddings?space=` | `knowledge:write` | chunk documents, store vectors | 400, 503 |
 | OPTIONS | any | none | CORS preflight, 204 | — |
 
 ```mermaid
 flowchart LR
   subgraph IN["Inbound"]
     W["Solo Web BFF"]
-    M["knowledge MCP 7 tools"]
+    M["knowledge MCP 8 tools"]
     H["Knowledge Hub /private"]
     SM["architecture-docs store-mirror"]
     DI["platform-ops-cli diary"]
