@@ -271,7 +271,7 @@ def test_claude_messages_attachments_and_legacy_text(tmp_path: Path) -> None:
     assert "created: 2025-03-04T05:06:07Z" in body
     assert "## Assistant (2025-03-04 05:06 UTC)" in body
     (with_tools,) = load(export, with_tools=True)
-    assert with_tools.messages[1].text == "Monday: write.\n\n[tool_use: calendar]"
+    assert with_tools.messages[1].text == "[tool_use: calendar]\n\nMonday: write."
 
 
 def test_provider_filter_and_unknown_records(tmp_path: Path) -> None:
@@ -578,3 +578,14 @@ def test_claude_tool_calls_keep_arguments_and_answers() -> None:
     assert tool("tool_use", call) == '[tool_use: calendar] {"day": "จันทร์"}'
     answer = {"name": "calendar", "content": [{"type": "text", "text": "free"}]}
     assert tool("tool_result", answer) == "[tool_result: calendar] free"
+
+
+def test_an_escaped_quote_does_not_end_a_password() -> None:
+    for text in (
+        r'password: "abc\"horse battery" ok',
+        r"{\"password\": \"abc\\\"horse battery\"} ok",
+    ):
+        hidden = chat_import.scrub(text)
+        assert "horse" not in hidden
+        assert "battery" not in hidden
+        assert hidden.endswith("ok")

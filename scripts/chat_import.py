@@ -76,8 +76,10 @@ SECRET_LIKE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
     r"|(?i:[\"']?(?:password|passwd|รหัสผ่าน|token|secret|api[_ -]?key|access[_-]?key"
     r"|client[_-]?secret)\\?[\"']?\s*[:=]\s*)"
-    # A quoted value goes whole, spaces and all; without a closing quote, the rest of the line.
-    r"(?:(?P<quote>\\?[\"'])(?:(?!(?P=quote))[^\n])*(?P=quote)?|[^\s\"',}]+))",
+    # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
+    # the rest of the line. The quote itself may be escaped (JSON inside JSON).
+    r"(?:(?P<quote>\\?[\"'])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
+    r"|[^\s\"',}]+))",
     re.DOTALL,
 )
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
@@ -374,19 +376,18 @@ def _claude_messages(record: dict[str, Any], *, with_tools: bool) -> list[Messag
         role = {"human": "user", "assistant": "assistant"}.get(sender)
         if role is None:
             continue
-        said: list[str] = []
-        tools: list[str] = []
+        parts: list[str] = []  # in the order they were said and done
         blocks = message.get("content")
         for block in blocks if isinstance(blocks, list) else []:
             if not isinstance(block, dict):
                 continue
             kind = block.get("type")
             if kind == "text":
-                said.append(_text(block.get("text")))
+                parts.append(_text(block.get("text")))
             elif kind in {"tool_use", "tool_result"} and with_tools:
-                tools.append(_claude_tool(kind, block))
+                parts.append(_claude_tool(kind, block))
             # "thinking" (private reasoning) and unknown block types are left out.
-        text = "\n\n".join(p for p in [*said, *tools] if p)
+        text = "\n\n".join(p for p in parts if p)
         # Older exports carry the text only as a string on the message itself.
         text = text or _text(message.get("text"))
         names: list[str] = []
