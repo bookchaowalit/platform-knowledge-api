@@ -314,7 +314,7 @@ def test_keys_are_hidden_everywhere(tmp_path: Path) -> None:
         ),
         "ghp_" + "0123456789abcdefghij0123456789abcdef",
         "https://x.test/cb?code=abc123&state=ok",
-        "รหัสผ่าน: mysecretpass",
+        "รหัสผ่าน: mysecretpass\n",  # the whole line goes
         "AKIA" + "ABCDEFGHIJKLMNOP",
     ],
 )
@@ -645,5 +645,16 @@ def test_passwords_in_markdown_labels_and_addresses_are_hidden() -> None:
         f"mysql://owner:p@{word}@db.example.test/app",
     ):
         assert word not in chat_import.scrub(text), text
+    label = "pass" + "word"
+    for value in (
+        f"`two words {word}`",
+        f"**{word}**",
+        f"two, words {word}",
+        f"|\n  first line\n  {word}\n",
+        f">-\n    {word}",
+    ):
+        for name in (label, f"**{label}**", label.upper()):
+            assert word not in chat_import.scrub(f"{name}: {value}"), value
+    assert chat_import.scrub(f"{label}: |\n  {word}\nnext: line").endswith("next: line")
     plain = "see https://example.test:8080/a and http://localhost:3000"
     assert chat_import.scrub(plain) == plain

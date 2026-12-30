@@ -74,12 +74,15 @@ SECRET_LIKE = re.compile(
     r"(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+|sk-[\w-]{16,}|gh[pousr]_\w{20,}"
     r"|github_pat_\w{20,}|xox[abpr]-[\w-]{10,}|AKIA[0-9A-Z]{16}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|(?i:[\"']?(?:password|passwd|รหัสผ่าน|token|secret|api[_ -]?key|access[_-]?key"
-    r"|client[_-]?secret)\\?[\"']?[*_`]*\s*[:=][*_`]*\s*[*_`]*)"  # also **Password:** `x`
+    r"|(?i:[\"']?(?:(?P<pw>(?<![?&])(?:password|passwd|รหัสผ่าน))|token|secret|api[_ -]?key|access[_-]?key"
+    r"|client[_-]?secret)\\?[\"']?[*_`]*\s*[:=][*_]*\s*[*_]*)"  # also **Password:** `x y`
     # A quoted value goes whole, spaces and escaped quotes too; without a closing quote,
     # the rest of the line. The quote itself may be escaped (JSON inside JSON).
-    r"(?:(?P<quote>\\?[\"'])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
-    r"|[^\s\"',}]+))",
+    r"(?:(?P<quote>\\?[\"'`])(?:\\{3}[\"']|(?!(?P=quote))(?:\\[^\n]|[^\n]))*(?P=quote)?"
+    # A YAML block (password: |) goes with its indented lines. A bare password may hold
+    # spaces and commas: the rest of its line goes. Other bare values end at a space.
+    r"|[|>][+-]?\d?[ \t]*\n(?:[ \t]+[^\n]*(?:\n|$))+"
+    r"|(?(pw)[^\n]+|[^\s\"'}]+)))",
     re.DOTALL,
 )
 AUTH = re.compile(r"(?i)\b(bearer|basic|token)\s+[\w.~+/=-]{8,}")
