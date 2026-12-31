@@ -183,8 +183,12 @@ def test_without_a_database_the_store_is_a_503(
     assert ready.payload["store"] == "disabled"
     store_ready = api.handle("GET", "/ready/store")
     assert (store_ready.status, store_ready.payload["store"]) == (503, "disabled")
+    down = api.handle("GET", "/readyz")
+    assert (down.status, down.payload) == (503, {"status": "not_ready"})
     configured = dev_api(catalog).handle("GET", "/ready")
     assert configured.payload["store"] == "available"
+    up = dev_api(catalog).handle("GET", "/readyz")
+    assert (up.status, up.payload) == (200, {"status": "ready"})
 
 
 class Keys:
@@ -334,6 +338,7 @@ def test_store_readiness_checks_migrations_and_runtime_grants(
                 503,
                 "unavailable",
             )
+            assert api.handle("GET", "/readyz").status == 503
             catalog_ready = api.handle("GET", "/ready")
             assert (catalog_ready.status, catalog_ready.payload["store"]) == (
                 200,

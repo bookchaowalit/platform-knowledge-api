@@ -1349,6 +1349,12 @@ class KnowledgeApi:
                 return Response(204, {})
             if method == "GET" and path == "/ready":
                 return self._ready()
+            if method == "GET" and path == "/readyz":
+                # The estate's one readiness address: does the database answer? No more than that.
+                up = self._store_status() == "available"
+                return Response(
+                    200 if up else 503, {"status": "ready" if up else "not_ready"}
+                )
             if method == "GET" and path == STORE_READINESS:
                 return self._store_readiness()
             if method == "GET" and path == "/health":
