@@ -472,6 +472,10 @@ def test_head_commit_marks_uncommitted_changes(tmp_path):
     git("commit", "--allow-empty", "--no-verify", "-m", "fixture")
     head = git("rev-parse", "HEAD")
     assert deploy.head_commit(tmp_path) == head
+    (tmp_path / "export").mkdir()
+    assert (
+        deploy.head_commit(tmp_path / "export") is None
+    )  # another repository's commit
     git("config", "status.showUntrackedFiles", "no")
     (tmp_path / "new.py").write_text("")
     assert deploy.head_commit(tmp_path) == f"{head}-dirty"

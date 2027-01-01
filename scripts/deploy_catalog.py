@@ -258,7 +258,7 @@ def head_commit(repo: Path = ROOT) -> str | None:
     outputs = []
     # Untracked files are uploaded too, so a status.showUntrackedFiles=no setting must not hide them.
     status = ["status", "--porcelain", "--untracked-files=normal"]
-    for args in (["rev-parse", "HEAD"], status):
+    for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "HEAD"], status):
         try:
             result = subprocess.run(
                 ["git", *args], cwd=repo, capture_output=True, text=True, check=False
@@ -268,7 +268,9 @@ def head_commit(repo: Path = ROOT) -> str | None:
         if result.returncode != 0:
             return None
         outputs.append(result.stdout.strip())
-    head, changes = outputs
+    top, head, changes = outputs
+    if Path(top).resolve() != repo.resolve():
+        return None  # a copy without its own .git inside another repository
     return f"{head}-dirty" if changes else head
 
 

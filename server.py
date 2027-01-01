@@ -173,7 +173,7 @@ def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def running_commit(path: Path = COMMIT_FILE) -> str | None:
+def running_commit(path: Path) -> str | None:
     """The Git commit this build was made from, or None when it is unknown.
 
     The file in the image, else RAILWAY_GIT_COMMIT_SHA (set by Railway on deploys from GitHub).
@@ -613,7 +613,7 @@ class KnowledgeApi:
         write_grants: tuple[WriteGrant, ...] | None = None,
         store: Store | None = None,
     ) -> None:
-        self.commit = running_commit()
+        self.commit = running_commit(COMMIT_FILE)
         self.catalog = CatalogStore(catalog_path)
         self.store = store if store is not None else store_from_env()
         self.overlay = catalog_overlay_for(self.store)

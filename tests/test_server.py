@@ -220,7 +220,11 @@ class KnowledgeApiTest(unittest.TestCase):
     def test_health_names_the_running_commit(self) -> None:
         sha = "0123456789abcdef0123456789abcdef01234567"
         for value, expected in ((sha, sha), (None, None), ("", None), ("main", None)):
-            with self.subTest(value=value), patch.dict(os.environ):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ),
+                patch("server.COMMIT_FILE", self.catalog_path.with_name("absent.txt")),
+            ):
                 os.environ.pop("RAILWAY_GIT_COMMIT_SHA", None)
                 if value is not None:
                     os.environ["RAILWAY_GIT_COMMIT_SHA"] = value
