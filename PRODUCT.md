@@ -45,7 +45,7 @@ canonical URLs. One owner, one catalog; no multi-tenant access.
 
 ## Capabilities and Constraints
 
-- `GET /health`: public liveness. `GET /ready`: 200 only when the catalog loads and the JWT
+- `GET /health`: public liveness and the running build's `commit` (`null` if unknown). `GET /ready`: 200 only when the catalog loads and the JWT
   configuration is valid.
 - `GET /api/v1/knowledge?q=&root_area=&document_type=&status=&tag=&limit=&offset=`: summary
   (totals, linked documents, graph edges), shelves per root area, type/status/tag signals and one

@@ -23,7 +23,11 @@ from service_auth import AuthPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from server import KnowledgeApi, KnowledgeRequestHandler  # noqa: E402 - after the repo root is on sys.path
+from server import (  # noqa: E402 - after the repo root is on sys.path
+    KnowledgeApi,
+    KnowledgeRequestHandler,
+    running_commit,
+)
 
 
 class KnowledgeApiTest(unittest.TestCase):
@@ -212,6 +216,29 @@ class KnowledgeApiTest(unittest.TestCase):
             api.handle("GET", "/api/v1/knowledge/document?path=docs/one.md").status
             == 401
         )
+
+    def test_health_names_the_running_commit(self) -> None:
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        for value, expected in ((sha, sha), (None, None), ("", None), ("main", None)):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ),
+                patch("server.COMMIT_FILE", self.catalog_path.with_name("absent.txt")),
+            ):
+                os.environ.pop("RAILWAY_GIT_COMMIT_SHA", None)
+                if value is not None:
+                    os.environ["RAILWAY_GIT_COMMIT_SHA"] = value
+                health = KnowledgeApi(self.catalog_path).handle("GET", "/health")
+                assert health.status == 200
+                assert health.payload["commit"] == expected
+
+    def test_commit_file_in_the_image_comes_before_the_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "commit.txt"
+            with patch.dict(os.environ, {"RAILWAY_GIT_COMMIT_SHA": "b" * 40}):
+                assert running_commit(path) == "b" * 40
+                path.write_text("a" * 40 + "-dirty\n", encoding="utf-8")
+                assert running_commit(path) == "a" * 40 + "-dirty"
 
     def test_static_token_is_never_production_authorization(self) -> None:
         with patch.dict(os.environ, {}, clear=True):

@@ -92,6 +92,9 @@ WRITE_FIELDS = frozenset(
 )
 SAFE_SEGMENT_RE = re.compile(r"^[^\x00]+$")
 ALIAS_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# Written by scripts/deploy_catalog.py for the upload: `railway up` tells Railway no commit.
+COMMIT_FILE = Path(__file__).resolve().parent / "data" / "commit.txt"
+COMMIT_RE = re.compile(r"[0-9a-f]{40}(-dirty)?")
 
 
 class ApiError(Exception):
@@ -168,6 +171,19 @@ def write_grants_from_env() -> tuple[WriteGrant, ...] | None:
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def running_commit(path: Path) -> str | None:
+    """The Git commit this build was made from, or None when it is unknown.
+
+    The file in the image, else RAILWAY_GIT_COMMIT_SHA (set by Railway on deploys from GitHub).
+    ``-dirty`` marks a build from a checkout with uncommitted changes."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        value = ""
+    value = value or os.environ.get("RAILWAY_GIT_COMMIT_SHA", "").strip()
+    return value if COMMIT_RE.fullmatch(value) else None
 
 
 def default_catalog_path() -> Path:
@@ -597,6 +613,7 @@ class KnowledgeApi:
         write_grants: tuple[WriteGrant, ...] | None = None,
         store: Store | None = None,
     ) -> None:
+        self.commit = running_commit(COMMIT_FILE)
         self.catalog = CatalogStore(catalog_path)
         self.store = store if store is not None else store_from_env()
         self.overlay = catalog_overlay_for(self.store)
@@ -1364,6 +1381,7 @@ class KnowledgeApi:
                         "status": "ok",
                         "service": SERVICE_NAME,
                         "schema_version": SCHEMA_VERSION,
+                        "commit": self.commit,
                         "timestamp": utc_now(),
                     },
                 )

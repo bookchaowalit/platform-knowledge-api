@@ -30,4 +30,4 @@ Sources: `Dockerfile`, `.railway/railway.ts`, `.railway/railway.ts`, `.railwayig
 ## Open questions
 
 - `service.yaml` ยังเขียน `deploy.target: unassigned`, `writes: []` และ README "Target assignment and live deployment remain pending": ล้าสมัย
-- commit ใดของ main รันอยู่บน production ตอนนี้ (ดู Railway deployment list; เรียกไม่ได้ในงานนี้)
+- commit ใดของ main รันอยู่บน production ตอนนี้ (ดู `commit` ใน `GET /health` หลัง deploy ครั้งถัดไปด้วย `deploy_catalog.py`; รุ่นก่อนหน้านั้นไม่มีค่านี้)
