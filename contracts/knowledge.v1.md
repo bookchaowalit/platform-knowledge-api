@@ -78,7 +78,9 @@ See [runtime configuration](../README.md#scoped-authorization-and-readiness).
 Errors keep the v1 envelope: 401 invalid token, 403 owner/tenant/scope denial,
 503 missing or invalid JWT configuration. Static tokens are local-development only.
 
-`GET /health` remains public liveness. `GET /ready` returns safe
+`GET /health` remains public liveness. Its `commit` is the Git commit of the
+running build (40 hex digits, then `-dirty` if built with uncommitted changes)
+or `null` when unknown. `GET /ready` returns safe
 `status`, `source` (available/unavailable), and `auth`
 (ready/development/disabled); 200 requires parsed source and configured JWT,
 otherwise 503. No metadata rows appear in readiness responses.

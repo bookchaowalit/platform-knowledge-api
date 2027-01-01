@@ -4,7 +4,7 @@
 
 | Method | Path | Auth | Purpose | Main errors |
 |---|---|---|---|---|
-| GET | `/health` | public | liveness | — |
+| GET | `/health` | public | liveness, `commit` of the running build (null if unknown) | — |
 | GET | `/ready` | public | catalog + auth readiness, `store` reported | 503 not_ready |
 | GET | `/ready/store` | public | document store schema, runtime grants and read/write auth readiness | 503 not_ready |
 | GET | `/api/v1/knowledge` | `knowledge:read` | overview, search, filters, page | 400 invalid_limit/offset/field, 503 catalog_* |

@@ -456,6 +456,26 @@ def test_a_relative_interpreter_keeps_its_venv_symlink(tmp_path, monkeypatch):
     assert run.calls[0][0][0] == str(tmp_path / "venv" / "bin" / "python")
 
 
+def test_head_commit_marks_uncommitted_changes(tmp_path):
+    def git(*args: str) -> str:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, "-c", "commit.gpgsign=false", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    assert deploy.head_commit(tmp_path) is None  # not a Git checkout
+    git("init")
+    git("commit", "--allow-empty", "--no-verify", "-m", "fixture")
+    head = git("rev-parse", "HEAD")
+    assert deploy.head_commit(tmp_path) == head
+    (tmp_path / "new.py").write_text("")
+    assert deploy.head_commit(tmp_path) == f"{head}-dirty"
+
+
 class RailwayTest(unittest.TestCase):
     def test_command_names_target_and_keeps_ignored_catalog(self):
         run = Recorder()
@@ -584,6 +604,34 @@ class MainTest(unittest.TestCase):
         )
         assert code == 0
         assert run.calls[0][0][:2] == ["railway", "up"]
+
+    def test_upload_carries_the_commit_and_leaves_no_file(self):
+        commit_txt = self.dest.with_name("commit.txt")
+        for commit, returncode in (("a" * 40, 0), (None, 0), ("b" * 40, 1)):
+            commit_txt.write_text("stale", encoding="utf-8")
+            seen = []
+
+            def run(cmd, seen=seen, returncode=returncode, **_kwargs):
+                seen.append(commit_txt.read_text() if commit_txt.exists() else None)
+                return subprocess.CompletedProcess(cmd, returncode)
+
+            with self.subTest(commit=commit, returncode=returncode):
+                code = deploy.main(
+                    ["--source", str(self.source), "--url", "https://api.example"],
+                    dest=self.dest,
+                    run=run,
+                    fetch=lambda u, token=None: (
+                        200,
+                        {"catalog": {"revision": self.revision}},
+                    ),
+                    token=lambda: "t",
+                    commit=lambda commit=commit: commit,
+                    sleep=lambda _s: None,
+                    environ={},
+                )
+                assert code == returncode
+                assert seen == [commit + "\n" if commit else None]
+                assert not commit_txt.exists()
 
     def test_source_required(self):
         assert (

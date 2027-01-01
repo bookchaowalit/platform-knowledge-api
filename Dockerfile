@@ -10,7 +10,8 @@ WORKDIR /app
 COPY vendor/service-auth /app/vendor/service-auth
 COPY pyproject.toml uv.lock server.py _sentry.py catalog_overlay.py document_store.py search_index.py outbox.py gateway.py gateway_http.py /app/
 RUN uv sync --frozen --no-dev --no-editable --no-cache --python /usr/local/bin/python3
-COPY data/document-catalog.json /app/data/document-catalog.json
+# commit.txt is written by scripts/deploy_catalog.py; the wildcard lets a build without it pass.
+COPY data/document-catalog.json data/commit.tx[t] /app/data/
 RUN chmod -R a+rX /app/data
 
 RUN useradd --system --uid 10001 app

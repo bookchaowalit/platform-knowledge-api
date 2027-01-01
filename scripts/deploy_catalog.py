@@ -8,7 +8,8 @@ repeatable path from the generator's output to the running service:
    (only when the source comes from ``SOLO_ARCHITECTURE_DOCS_ROOT``); the generator lives in
    platform-ops-cli/architecture (``SOLO_ARCHITECTURE_TOOLS``) unless the tree still has its own;
 2. validate the source and stage it atomically as ``data/document-catalog.json``;
-3. ``railway up --ci --no-gitignore`` (uploads the git-ignored snapshot);
+3. ``railway up --ci --no-gitignore`` (uploads the git-ignored snapshot, and the checkout's
+   commit as ``data/commit.txt`` so that ``/health`` can name it);
 4. wait for ``/ready``, then read ``catalog.revision`` with a minted service JWT
    and require it to equal the staged snapshot's SHA-256.
 
@@ -38,7 +39,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -251,6 +253,36 @@ def stage(source: Path, dest: Path) -> Staged:
     return staged
 
 
+def head_commit(repo: Path = ROOT) -> str | None:
+    """The commit checked out in ``repo``, ``-dirty`` with uncommitted changes; None without Git."""
+    outputs = []
+    for args in (["rev-parse", "HEAD"], ["status", "--porcelain"]):
+        try:
+            result = subprocess.run(
+                ["git", *args], cwd=repo, capture_output=True, text=True, check=False
+            )
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        outputs.append(result.stdout.strip())
+    head, changes = outputs
+    return f"{head}-dirty" if changes else head
+
+
+@contextmanager
+def commit_file(path: Path, commit: str | None) -> Iterator[None]:
+    """``path`` holds ``commit`` during the upload only, so a later manual `railway up` cannot
+    carry an old one."""
+    path.unlink(missing_ok=True)
+    try:
+        if commit:
+            path.write_text(commit + "\n", encoding="utf-8")
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def railway_up(repo: Path, target: Target, *, run: Run) -> None:
     cmd = ["railway", "up", "--ci", "--no-gitignore"]
     if target.project:
@@ -345,6 +377,7 @@ def main(
     run: Run = subprocess.run,
     fetch: Fetch = fetch_json,
     token: Callable[[], str] = _mint,
+    commit: Callable[[], str | None] = head_commit,
     sleep: Callable[[float], None] = time.sleep,
     environ: Mapping[str, str] = os.environ,
 ) -> int:
@@ -388,7 +421,10 @@ def main(
             environ.get("KNOWLEDGE_API_RAILWAY_ENVIRONMENT", "production"),
             environ.get("KNOWLEDGE_API_RAILWAY_SERVICE", "solo-knowledge-api"),
         )
-        railway_up(ROOT, target, run=run)
+        deployed = commit()
+        print(f"commit {deployed or 'unknown (/health will answer null)'}")
+        with commit_file(dest.with_name("commit.txt"), deployed):
+            railway_up(ROOT, target, run=run)
         verify(base, staged.revision, token=token, fetch=fetch, sleep=sleep)
     except DeployError as error:
         print(f"FAIL: {error}", file=sys.stderr)

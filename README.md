@@ -179,7 +179,8 @@ uv run python scripts/store_index.py search "สำรองข้อมูล�
 
 ## Boundary and authentication
 
-- `GET /health` is public liveness, not catalog readiness.
+- `GET /health` is public liveness, not catalog readiness. Its `commit` is the Git commit the
+  running build was made from (see [Deploy](#deploy)).
 - Knowledge endpoints require scoped JWT authorization in production. Static
   `KNOWLEDGE_API_TOKEN` is supported only in local development.
 - The default host is loopback. A non-loopback host requires valid scoped JWT
@@ -235,6 +236,10 @@ Environment and service default to `production` / `solo-knowledge-api`
 (`KNOWLEDGE_API_RAILWAY_ENVIRONMENT`, `KNOWLEDGE_API_RAILWAY_SERVICE`). `--url` must pass the same https-only check as
 `EMPIRE_KNOWLEDGE_API`, and requests never follow redirects, so the token stays on that host.
 Nothing secret is printed.
+
+`GET /health` answers `commit`: the checkout's commit, which the script uploads as `data/commit.txt`
+(git-ignored, removed after the upload). `-dirty` after it means the checkout had uncommitted
+changes. It is `null` when unknown, as after a manual `railway up` or `docker build`.
 
 The image contains the declared catalog snapshot, service code and auth library;
 no document bodies or root repository mount. Its source path is explicitly
