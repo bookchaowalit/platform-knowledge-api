@@ -256,7 +256,9 @@ def stage(source: Path, dest: Path) -> Staged:
 def head_commit(repo: Path = ROOT) -> str | None:
     """The commit checked out in ``repo``, ``-dirty`` with uncommitted changes; None without Git."""
     outputs = []
-    for args in (["rev-parse", "HEAD"], ["status", "--porcelain"]):
+    # Untracked files are uploaded too, so a status.showUntrackedFiles=no setting must not hide them.
+    status = ["status", "--porcelain", "--untracked-files=normal"]
+    for args in (["rev-parse", "HEAD"], status):
         try:
             result = subprocess.run(
                 ["git", *args], cwd=repo, capture_output=True, text=True, check=False
